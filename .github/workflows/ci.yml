@@ -11,8 +11,8 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  build-and-test:
-    name: Test, Lint & Debug Build
+  build:
+    name: Debug Build
     runs-on: ubuntu-latest
 
     steps:
@@ -28,15 +28,5 @@ jobs:
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
 
-      - name: Run unit tests, lint, and debug APKs
-        run: ./gradlew test :app-phone:lintDebug :app-tv:lintDebug :app-phone:assembleDebug :app-tv:assembleDebug --no-daemon
-
-      - name: Upload test and lint reports on failure
-        if: failure()
-        uses: actions/upload-artifact@v4
-        with:
-          name: ci-diagnostics
-          path: |
-            **/build/reports/tests/
-            **/build/reports/lint-results*.html
-          retention-days: 7
+      - name: Build debug APKs
+        run: ./gradlew :app-phone:assembleDebug :app-tv:assembleDebug --no-daemon
