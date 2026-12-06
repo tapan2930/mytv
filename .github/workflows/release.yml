@@ -200,13 +200,47 @@ jobs:
             fi
           done
 
-      - name: Decode release keystore
+      - name: Decode and verify release keystore
         shell: bash
         env:
           ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
         run: |
           set -euo pipefail
-          echo "${ANDROID_KEYSTORE_BASE64}" | base64 --decode > "${RUNNER_TEMP}/release.jks"
+          python3 - <<'PY'
+          import base64, os, sys
+
+          raw = os.environ.get("ANDROID_KEYSTORE_BASE64", "")
+          cleaned = "".join(raw.split())
+          if not cleaned:
+              print("::error::ANDROID_KEYSTORE_BASE64 is empty after stripping whitespace.", file=sys.stderr)
+              sys.exit(1)
+
+          pad = (-len(cleaned)) % 4
+          if pad:
+              cleaned += "=" * pad
+
+          try:
+              data = base64.b64decode(cleaned, validate=True)
+          except Exception as exc:
+              print(
+                  f"::error::ANDROID_KEYSTORE_BASE64 is not valid base64 (length={len(cleaned)}): {exc}. "
+                  "Generate it with: base64 -i keystore/release.jks | tr -d '\\n' | pbcopy",
+                  file=sys.stderr,
+              )
+              sys.exit(1)
+
+          out_path = os.path.join(os.environ["RUNNER_TEMP"], "release.jks")
+          with open(out_path, "wb") as f:
+              f.write(data)
+          print(f"Decoded keystore ({len(data)} bytes).")
+          PY
+
+          keytool -list \
+            -keystore "${RUNNER_TEMP}/release.jks" \
+            -storepass "${ANDROID_KEYSTORE_PASSWORD}" \
+            -alias "${ANDROID_KEY_ALIAS}" >/dev/null
 
       - name: Build signed release APKs (Server & Client)
         env:
