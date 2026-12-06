@@ -11,6 +11,7 @@ import androidx.media3.common.TrackSelectionOverride
 import androidx.media3.common.Tracks
 import androidx.media3.common.VideoSize
 import androidx.media3.common.util.UnstableApi
+import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
 import com.localcast.core.model.PlaybackState
 import kotlinx.coroutines.CoroutineScope
@@ -91,8 +92,12 @@ class TvPlayerManager(private val context: Context) {
     private val _mediaFormatInfo = MutableStateFlow(MediaFormatInfo())
     val mediaFormatInfo: StateFlow<MediaFormatInfo> = _mediaFormatInfo.asStateFlow()
 
+    private val _playbackError = MutableStateFlow<String?>(null)
+    val playbackError: StateFlow<String?> = _playbackError.asStateFlow()
+
     private var currentTitle: String = ""
     private var currentMediaId: String? = null
+    private var lastStartPositionMs: Long = 0L
     var currentStreamUrl: String = ""
         private set
     var currentMimeType: String = "video/mp4"
@@ -102,7 +107,9 @@ class TvPlayerManager(private val context: Context) {
     var onPlaybackError: ((errorMsg: String) -> Unit)? = null
 
     private fun initPlayer() {
-        val player = ExoPlayer.Builder(context).build()
+        val renderersFactory = DefaultRenderersFactory(context)
+            .setEnableDecoderFallback(true)
+        val player = ExoPlayer.Builder(context, renderersFactory).build()
         // Subtitles off by default
         player.trackSelectionParameters = player.trackSelectionParameters
             .buildUpon()
@@ -119,7 +126,17 @@ class TvPlayerManager(private val context: Context) {
 
             override fun onPlayerError(error: PlaybackException) {
                 Log.e("TvPlayerManager", "ExoPlayer playback error: ${error.message} (code ${error.errorCode})", error)
-                onPlaybackError?.invoke(error.localizedMessage ?: "Playback error: ${error.errorCodeName}")
+                val friendlyMsg = when (error.errorCode) {
+                    PlaybackException.ERROR_CODE_DECODER_INIT_FAILED,
+                    PlaybackException.ERROR_CODE_DECODING_FAILED,
+                    PlaybackException.ERROR_CODE_DECODING_FORMAT_UNSUPPORTED,
+                    PlaybackException.ERROR_CODE_DECODING_FORMAT_EXCEEDS_CAPABILITIES -> {
+                        "This TV's built-in video decoder doesn't support this format/resolution (${error.errorCodeName}). Try opening in VLC."
+                    }
+                    else -> error.localizedMessage ?: "Playback error: ${error.errorCodeName}"
+                }
+                _playbackError.value = friendlyMsg
+                onPlaybackError?.invoke(friendlyMsg)
                 updateState()
             }
 
@@ -330,7 +347,14 @@ class TvPlayerManager(private val context: Context) {
         currentMediaId = id
         currentStreamUrl = streamUrl
         currentMimeType = mimeType
+        lastStartPositionMs = startPositionMs
         _mediaFormatInfo.value = MediaFormatInfo()
+        _playbackError.value = null
+
+        // Tear down any previous/errored decoder session cleanly before preparing a new stream
+        if (exoPlayer.playbackState != Player.STATE_IDLE || exoPlayer.playerError != null) {
+            exoPlayer.stop()
+        }
 
         val mediaItem = MediaItem.fromUri(streamUrl)
         exoPlayer.setMediaItem(mediaItem, startPositionMs)
@@ -344,6 +368,13 @@ class TvPlayerManager(private val context: Context) {
         exoPlayer.prepare()
         exoPlayer.play()
         updateState()
+    }
+
+    fun retryCurrentStream() {
+        val id = currentMediaId ?: return
+        if (currentStreamUrl.isBlank()) return
+        val resumePos = exoPlayer.currentPosition.takeIf { it > 0L } ?: lastStartPositionMs
+        playMediaStream(currentStreamUrl, currentTitle, id, currentMimeType, resumePos)
     }
 
     fun play() {
@@ -395,6 +426,7 @@ class TvPlayerManager(private val context: Context) {
             player.clearMediaItems()
         }
         _mediaFormatInfo.value = MediaFormatInfo()
+        _playbackError.value = null
         updateState()
     }
 

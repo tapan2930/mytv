@@ -477,6 +477,7 @@ fun TvPlayerScreen(
     val audioTracks by viewModel.audioTracks.collectAsState()
     val subtitleTracks by viewModel.subtitleTracks.collectAsState()
     val mediaFormatInfo by viewModel.mediaFormatInfo.collectAsState()
+    val playbackError by viewModel.playbackError.collectAsState()
     val playlist by viewModel.playlist.collectAsState()
     val currentPlaylistIndex by viewModel.currentPlaylistIndex.collectAsState()
 
@@ -522,6 +523,7 @@ fun TvPlayerScreen(
                 audioTracks = audioTracks,
                 subtitleTracks = subtitleTracks,
                 mediaFormatInfo = mediaFormatInfo,
+                playbackError = playbackError,
                 playlist = playlist,
                 currentPlaylistIndex = currentPlaylistIndex,
                 viewModel = viewModel,

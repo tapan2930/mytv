@@ -55,8 +55,10 @@ import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.Launch
@@ -76,6 +78,7 @@ import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material.icons.filled.SystemUpdate
 import androidx.compose.material.icons.filled.Tv
 import androidx.compose.material.icons.filled.Wifi
 import androidx.compose.material3.Button
@@ -120,6 +123,9 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.media3.ui.PlayerView
 import androidx.tv.material3.Text
 import coil.compose.AsyncImage
@@ -129,6 +135,9 @@ import com.localcast.core.network.client.ConnectionState
 import com.localcast.core.network.storage.LastPlayedMedia
 import com.localcast.core.network.storage.PlayedMediaItem
 import com.localcast.core.network.storage.SettingsRepository
+import com.localcast.core.network.update.AppUpdateInfo
+import com.localcast.core.network.update.AppUpdateState
+import com.localcast.core.network.update.AppVersionComparator
 import com.localcast.tv.playback.AudioTrackInfo
 import com.localcast.tv.ui.theme.TvAccentBlue
 import com.localcast.tv.ui.theme.TvAccentCyan
@@ -150,12 +159,35 @@ import com.localcast.tv.ui.theme.TvTextSecondary
 @Composable
 fun TvSettingsScreen(viewModel: TvMainViewModel) {
     val preferredPlayer by viewModel.preferredPlayer.collectAsState(initial = SettingsRepository.PLAYER_BUILTIN)
+    val updateState by viewModel.appUpdateState.collectAsState()
+    val installedVersion = viewModel.installedAppVersion
+    val lifecycleOwner = LocalLifecycleOwner.current
     var showUnpairConfirmDialog by remember { mutableStateOf(false) }
+
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                viewModel.onAppResumed()
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+
+    val isUpdateModalOpen = updateState is AppUpdateState.UpdateAvailable ||
+        updateState is AppUpdateState.Downloading ||
+        updateState is AppUpdateState.Verifying ||
+        updateState is AppUpdateState.ReadyToInstall
+
+    BackHandler(enabled = isUpdateModalOpen) {
+        viewModel.dismissAppUpdate()
+    }
 
     Box(modifier = Modifier.fillMaxSize()) {
         Column(
             modifier = Modifier
                 .fillMaxSize()
+                .verticalScroll(rememberScrollState())
                 .padding(24.dp)
         ) {
             Text("Settings & Preferences", fontSize = 22.sp, fontWeight = FontWeight.Bold, color = TvTextPrimary)
@@ -334,6 +366,145 @@ fun TvSettingsScreen(viewModel: TvMainViewModel) {
 
             Spacer(modifier = Modifier.height(28.dp))
 
+            // App Updates Section
+            Column(modifier = Modifier.fillMaxWidth()) {
+                Text("App Updates", fontSize = 17.sp, fontWeight = FontWeight.Bold, color = TvTextPrimary)
+                Spacer(modifier = Modifier.height(4.dp))
+                Text(
+                    text = "Installed: v${installedVersion.versionName} (Build ${installedVersion.versionCode}) • Check GitHub Releases for new TV client updates.",
+                    fontSize = 13.sp,
+                    color = TvTextSecondary
+                )
+                Spacer(modifier = Modifier.height(12.dp))
+
+                Surface(
+                    color = TvSurfaceVariant.copy(alpha = 0.6f),
+                    shape = RoundedCornerShape(12.dp),
+                    border = BorderStroke(1.dp, Color.White.copy(alpha = 0.08f)),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(16.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Row(
+                            modifier = Modifier.weight(1f),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Icon(
+                                imageVector = Icons.Filled.SystemUpdate,
+                                contentDescription = null,
+                                tint = TvAccentCyan,
+                                modifier = Modifier.size(24.dp)
+                            )
+                            Spacer(modifier = Modifier.width(12.dp))
+                            Column {
+                                Text(
+                                    text = "My TV Client",
+                                    fontSize = 15.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    color = TvTextPrimary
+                                )
+                                Spacer(modifier = Modifier.height(2.dp))
+                                val (statusText, statusColor) = when (val state = updateState) {
+                                    AppUpdateState.Idle -> "Ready to check for updates" to TvTextSecondary
+                                    AppUpdateState.Checking -> "Checking GitHub releases..." to TvAccentCyan
+                                    is AppUpdateState.UpToDate -> "You are on the latest version (v${state.currentVersionName})" to TvAccentGreen
+                                    is AppUpdateState.NoReleasesFound -> "No published releases found yet" to TvTextSecondary
+                                    is AppUpdateState.UpdateAvailable -> "Update ${state.update.tagName} available (${AppVersionComparator.formatFileSize(state.update.sizeBytes)})" to TvAccentCyan
+                                    is AppUpdateState.Downloading -> "Downloading ${(state.progress * 100).toInt()}%..." to TvAccentCyan
+                                    is AppUpdateState.Verifying -> "Verifying checksum..." to TvAccentCyan
+                                    is AppUpdateState.ReadyToInstall -> "Update ${state.update.tagName} ready to install" to TvAccentGreen
+                                    is AppUpdateState.Error -> state.message to TvAccentRed
+                                }
+                                Text(
+                                    text = statusText,
+                                    fontSize = 13.sp,
+                                    color = statusColor
+                                )
+                            }
+                        }
+
+                        Spacer(modifier = Modifier.width(16.dp))
+
+                        var isCheckUpdateFocused by remember { mutableStateOf(false) }
+                        val checkUpdateScale by animateFloatAsState(
+                            targetValue = if (isCheckUpdateFocused) 1.05f else 1.0f,
+                            animationSpec = tween(durationMillis = 110, easing = FastOutSlowInEasing),
+                            label = "check_update_scale"
+                        )
+                        val checkUpdateBorder by animateColorAsState(
+                            targetValue = if (isCheckUpdateFocused) Color.White else Color.White.copy(alpha = 0.15f),
+                            animationSpec = tween(110),
+                            label = "check_update_border"
+                        )
+
+                        Box(
+                            modifier = Modifier
+                                .graphicsLayer {
+                                    scaleX = checkUpdateScale
+                                    scaleY = checkUpdateScale
+                                }
+                                .clip(RoundedCornerShape(10.dp))
+                                .then(
+                                    if (isCheckUpdateFocused) Modifier.background(Color.White)
+                                    else Modifier.background(TvBrandGradient)
+                                )
+                                .border(
+                                    width = if (isCheckUpdateFocused) 2.dp else 1.dp,
+                                    color = checkUpdateBorder,
+                                    shape = RoundedCornerShape(10.dp)
+                                )
+                                .onFocusChanged { isCheckUpdateFocused = it.isFocused }
+                                .focusable()
+                                .clickable {
+                                    when (val state = updateState) {
+                                        is AppUpdateState.ReadyToInstall -> viewModel.installReadyAppUpdate()
+                                        is AppUpdateState.Checking,
+                                        is AppUpdateState.Downloading,
+                                        is AppUpdateState.Verifying -> Unit
+                                        else -> viewModel.checkForAppUpdate()
+                                    }
+                                }
+                                .padding(horizontal = 18.dp, vertical = 12.dp)
+                        ) {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                if (updateState is AppUpdateState.Checking) {
+                                    CircularProgressIndicator(
+                                        modifier = Modifier.size(16.dp),
+                                        strokeWidth = 2.dp,
+                                        color = if (isCheckUpdateFocused) TvBackground else Color.White
+                                    )
+                                } else {
+                                    Icon(
+                                        imageVector = Icons.Filled.Refresh,
+                                        contentDescription = null,
+                                        tint = if (isCheckUpdateFocused) TvBackground else Color.White,
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                }
+                                Spacer(modifier = Modifier.width(8.dp))
+                                Text(
+                                    text = when (updateState) {
+                                        is AppUpdateState.Checking -> "Checking..."
+                                        is AppUpdateState.ReadyToInstall -> "Install Update"
+                                        else -> "Check for Updates"
+                                    },
+                                    fontSize = 13.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    color = if (isCheckUpdateFocused) TvBackground else Color.White
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
+            Spacer(modifier = Modifier.height(24.dp))
+
             // Unpair Button
             var isUnpairFocused by remember { mutableStateOf(false) }
             val unpairScale by animateFloatAsState(
@@ -494,5 +665,267 @@ fun TvSettingsScreen(viewModel: TvMainViewModel) {
                 }
             }
         }
+
+        // TV App Update Modal Overlay
+        if (isUpdateModalOpen) {
+            TvUpdateModalOverlay(
+                updateState = updateState,
+                onDownload = { viewModel.downloadAppUpdate(it) },
+                onInstall = { viewModel.installReadyAppUpdate() },
+                onDismiss = { viewModel.dismissAppUpdate() }
+            )
+        }
+    }
+}
+
+@Composable
+private fun TvUpdateModalOverlay(
+    updateState: AppUpdateState,
+    onDownload: (AppUpdateInfo) -> Unit,
+    onInstall: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    val primaryFocusRequester = remember { FocusRequester() }
+
+    LaunchedEffect(updateState::class) {
+        try {
+            primaryFocusRequester.requestFocus()
+        } catch (_: Exception) {}
+    }
+
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(Color.Black.copy(alpha = 0.8f)),
+        contentAlignment = Alignment.Center
+    ) {
+        Surface(
+            color = TvSurfaceVariant,
+            shape = RoundedCornerShape(16.dp),
+            border = BorderStroke(2.dp, TvAccentCyan),
+            modifier = Modifier.width(520.dp)
+        ) {
+            Column(
+                modifier = Modifier.padding(24.dp),
+                horizontalAlignment = Alignment.CenterHorizontally
+            ) {
+                Icon(
+                    imageVector = Icons.Filled.SystemUpdate,
+                    contentDescription = null,
+                    tint = TvAccentCyan,
+                    modifier = Modifier.size(38.dp)
+                )
+                Spacer(modifier = Modifier.height(12.dp))
+
+                when (updateState) {
+                    is AppUpdateState.UpdateAvailable -> {
+                        val update = updateState.update
+                        Text(
+                            text = "Update Available (${update.tagName})",
+                            fontSize = 19.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = Color.White
+                        )
+                        Spacer(modifier = Modifier.height(6.dp))
+                        Text(
+                            text = "Current: v${updateState.currentVersionName}  →  New: ${update.tagName}" +
+                                if (update.sizeBytes > 0L) " (${AppVersionComparator.formatFileSize(update.sizeBytes)})" else "",
+                            fontSize = 13.sp,
+                            color = TvAccentCyan,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                        if (update.releaseNotes.isNotBlank()) {
+                            Spacer(modifier = Modifier.height(12.dp))
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(130.dp)
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .background(TvBackground.copy(alpha = 0.6f))
+                                    .verticalScroll(rememberScrollState())
+                                    .padding(12.dp)
+                            ) {
+                                Text(
+                                    text = update.releaseNotes,
+                                    fontSize = 12.sp,
+                                    color = TvTextSecondary
+                                )
+                            }
+                        }
+                        Spacer(modifier = Modifier.height(20.dp))
+
+                        Row(
+                            horizontalArrangement = Arrangement.spacedBy(14.dp),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            TvModalActionButton(
+                                text = "Download & Update",
+                                defaultBg = TvAccentCyan,
+                                defaultTextColor = TvBackground,
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .focusRequester(primaryFocusRequester),
+                                onClick = { onDownload(update) }
+                            )
+                            TvModalActionButton(
+                                text = "Later",
+                                defaultBg = TvSurface,
+                                defaultTextColor = TvTextPrimary,
+                                modifier = Modifier.weight(1f),
+                                onClick = onDismiss
+                            )
+                        }
+                    }
+
+                    is AppUpdateState.Downloading -> {
+                        val pct = (updateState.progress * 100).toInt()
+                        Text(
+                            text = "Downloading ${updateState.update.tagName}",
+                            fontSize = 19.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = Color.White
+                        )
+                        Spacer(modifier = Modifier.height(12.dp))
+                        LinearProgressIndicator(
+                            progress = { updateState.progress },
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(8.dp)
+                                .clip(RoundedCornerShape(4.dp)),
+                            color = TvAccentCyan,
+                            trackColor = TvBackground
+                        )
+                        Spacer(modifier = Modifier.height(10.dp))
+                        Text(
+                            text = "$pct% • ${AppVersionComparator.formatFileSize(updateState.downloadedBytes)} / ${AppVersionComparator.formatFileSize(updateState.totalBytes)}",
+                            fontSize = 13.sp,
+                            color = TvTextSecondary
+                        )
+                        Spacer(modifier = Modifier.height(20.dp))
+                        TvModalActionButton(
+                            text = "Cancel Download",
+                            defaultBg = TvAccentRed,
+                            defaultTextColor = Color.White,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .focusRequester(primaryFocusRequester),
+                            onClick = onDismiss
+                        )
+                    }
+
+                    is AppUpdateState.Verifying -> {
+                        Text(
+                            text = "Verifying Update",
+                            fontSize = 19.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = Color.White
+                        )
+                        Spacer(modifier = Modifier.height(12.dp))
+                        LinearProgressIndicator(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(8.dp)
+                                .clip(RoundedCornerShape(4.dp)),
+                            color = TvAccentCyan,
+                            trackColor = TvBackground
+                        )
+                        Spacer(modifier = Modifier.height(10.dp))
+                        Text(
+                            text = "Checking APK integrity and SHA-256 signature...",
+                            fontSize = 13.sp,
+                            color = TvTextSecondary
+                        )
+                        Spacer(modifier = Modifier.height(20.dp))
+                        TvModalActionButton(
+                            text = "Cancel",
+                            defaultBg = TvSurface,
+                            defaultTextColor = TvTextPrimary,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .focusRequester(primaryFocusRequester),
+                            onClick = onDismiss
+                        )
+                    }
+
+                    is AppUpdateState.ReadyToInstall -> {
+                        val needsPermission = updateState.needsUnknownSourcePermission
+                        Text(
+                            text = if (needsPermission) "Permission Required" else "Ready to Update",
+                            fontSize = 19.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = Color.White
+                        )
+                        Spacer(modifier = Modifier.height(8.dp))
+                        Text(
+                            text = if (needsPermission) {
+                                "${updateState.update.tagName} is downloaded and verified. Allow installing unknown apps in TV Settings, then return to update."
+                            } else {
+                                "${updateState.update.tagName} has been downloaded and verified. Select Install Update to launch the Android TV updater."
+                            },
+                            fontSize = 13.sp,
+                            color = TvTextSecondary,
+                            textAlign = TextAlign.Center
+                        )
+                        Spacer(modifier = Modifier.height(20.dp))
+                        Row(
+                            horizontalArrangement = Arrangement.spacedBy(14.dp),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            TvModalActionButton(
+                                text = if (needsPermission) "Open Settings" else "Install Update",
+                                defaultBg = TvAccentGreen,
+                                defaultTextColor = TvBackground,
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .focusRequester(primaryFocusRequester),
+                                onClick = onInstall
+                            )
+                            TvModalActionButton(
+                                text = "Later",
+                                defaultBg = TvSurface,
+                                defaultTextColor = TvTextPrimary,
+                                modifier = Modifier.weight(1f),
+                                onClick = onDismiss
+                            )
+                        }
+                    }
+
+                    else -> Unit
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun TvModalActionButton(
+    text: String,
+    defaultBg: Color,
+    defaultTextColor: Color,
+    modifier: Modifier = Modifier,
+    onClick: () -> Unit
+) {
+    var isFocused by remember { mutableStateOf(false) }
+    Box(
+        modifier = modifier
+            .clip(RoundedCornerShape(8.dp))
+            .background(if (isFocused) Color.White else defaultBg)
+            .border(
+                width = if (isFocused) 2.dp else 1.dp,
+                color = if (isFocused) Color.White else Color.White.copy(alpha = 0.2f),
+                shape = RoundedCornerShape(8.dp)
+            )
+            .onFocusChanged { isFocused = it.isFocused }
+            .focusable()
+            .clickable { onClick() }
+            .padding(vertical = 10.dp),
+        contentAlignment = Alignment.Center
+    ) {
+        Text(
+            text = text,
+            fontSize = 13.sp,
+            fontWeight = FontWeight.Bold,
+            color = if (isFocused) TvBackground else defaultTextColor
+        )
     }
 }

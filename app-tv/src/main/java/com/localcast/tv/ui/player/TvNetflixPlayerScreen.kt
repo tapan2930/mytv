@@ -54,6 +54,7 @@ fun TvNetflixPlayerScreen(
     audioTracks: List<AudioTrackInfo>,
     subtitleTracks: List<SubtitleTrackInfo> = emptyList(),
     mediaFormatInfo: MediaFormatInfo = MediaFormatInfo(),
+    playbackError: String? = null,
     playlist: List<MediaItem> = emptyList(),
     currentPlaylistIndex: Int = -1,
     viewModel: TvMainViewModel,
@@ -88,7 +89,9 @@ fun TvNetflixPlayerScreen(
     var playbackSpeed by remember { mutableStateOf(1.0f) }
 
     // ─── Buffering ───
-    val isBuffering = playbackState.isPlaying.not() &&
+    val hasPlaybackError = !playbackError.isNullOrBlank()
+    val isBuffering = !hasPlaybackError &&
+        playbackState.isPlaying.not() &&
         playbackState.positionMs > 0 &&
         playbackState.durationMs > 0 &&
         !playbackState.isEnded
@@ -232,7 +235,7 @@ fun TvNetflixPlayerScreen(
         }
     }
 
-    val isBackgroundControlsFocusable = isControllerVisible && !isAnyDrawerOpen
+    val isBackgroundControlsFocusable = isControllerVisible && !isAnyDrawerOpen && !hasPlaybackError
     var wasAnyDrawerOpen by remember { mutableStateOf(false) }
 
     // Focus restoration & dismissal handlers for drawers
@@ -293,6 +296,11 @@ fun TvNetflixPlayerScreen(
     }
 
     // ─── BackHandler Priority Chain ───
+    // 0. Close playback on fatal player error
+    BackHandler(enabled = hasPlaybackError) {
+        viewModel.stopPlayback()
+    }
+
     // 1. Close queue drawer
     BackHandler(enabled = isQueueDrawerOpen) {
         dismissQueueDrawer()
@@ -336,9 +344,9 @@ fun TvNetflixPlayerScreen(
         modifier = Modifier
             .fillMaxSize()
             .focusRequester(rootFocusRequester)
-            .focusable(!isControllerVisible && !isUpNextVisible && !isAnyDrawerOpen)
+            .focusable(!isControllerVisible && !isUpNextVisible && !isAnyDrawerOpen && !hasPlaybackError)
             .onKeyEvent { keyEvent ->
-                if (!isControllerVisible && !isUpNextVisible && !isAnyDrawerOpen && keyEvent.type == KeyEventType.KeyDown) {
+                if (!isControllerVisible && !isUpNextVisible && !isAnyDrawerOpen && !hasPlaybackError && keyEvent.type == KeyEventType.KeyDown) {
                     when (keyEvent.nativeKeyEvent.keyCode) {
                         android.view.KeyEvent.KEYCODE_DPAD_CENTER,
                         android.view.KeyEvent.KEYCODE_ENTER,
@@ -633,6 +641,14 @@ fun TvNetflixPlayerScreen(
             },
             onDismiss = dismissQueueDrawer,
             onInteraction = { userInteractedTime = System.currentTimeMillis() }
+        )
+
+        // ── Layer 11: Playback Error Overlay (e.g. Unsupported 4K/HEVC Codec) ──
+        PlayerErrorOverlay(
+            errorMessage = playbackError,
+            onRetry = { viewModel.playerManager.retryCurrentStream() },
+            onOpenExternalPlayer = { viewModel.playInExternalPlayer() },
+            onClose = { viewModel.stopPlayback() }
         )
     }
 }

@@ -3094,3 +3094,223 @@ fun BufferingIndicator(
         }
     }
 }
+
+// ──────────────────────────────────────────────────────────────
+// Component 11: PlayerErrorOverlay (Codec / Playback Failure)
+// ──────────────────────────────────────────────────────────────
+
+@Composable
+fun PlayerErrorOverlay(
+    errorMessage: String?,
+    onRetry: () -> Unit,
+    onOpenExternalPlayer: () -> Unit,
+    onClose: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    AnimatedVisibility(
+        visible = !errorMessage.isNullOrBlank(),
+        enter = fadeIn(tween(200)) + scaleIn(initialScale = 0.94f, animationSpec = tween(200)),
+        exit = fadeOut(tween(150)),
+        modifier = modifier
+    ) {
+        if (!errorMessage.isNullOrBlank()) {
+            val retryFocusRequester = remember { FocusRequester() }
+            val vlcFocusRequester = remember { FocusRequester() }
+            val closeFocusRequester = remember { FocusRequester() }
+            var isRetryFocused by remember { mutableStateOf(false) }
+            var isVlcFocused by remember { mutableStateOf(false) }
+            var isCloseFocused by remember { mutableStateOf(false) }
+
+            LaunchedEffect(errorMessage) {
+                kotlinx.coroutines.delay(60)
+                try { vlcFocusRequester.requestFocus() } catch (_: Exception) {}
+            }
+
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(Color.Black.copy(alpha = 0.78f)),
+                contentAlignment = Alignment.Center
+            ) {
+                androidx.compose.foundation.layout.Column(
+                    modifier = Modifier
+                        .width(540.dp)
+                        .shadow(16.dp, RoundedCornerShape(16.dp))
+                        .clip(RoundedCornerShape(16.dp))
+                        .background(Color(0xF8141622))
+                        .border(1.5.dp, TvAccentRed.copy(alpha = 0.55f), RoundedCornerShape(16.dp))
+                        .padding(24.dp),
+                    verticalArrangement = Arrangement.spacedBy(14.dp)
+                ) {
+                    Text(
+                        text = "Playback Error",
+                        fontSize = 18.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = TvAccentRed
+                    )
+                    Text(
+                        text = errorMessage,
+                        fontSize = 14.sp,
+                        color = Color.White.copy(alpha = 0.92f)
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .weight(1f)
+                                .focusRequester(retryFocusRequester)
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(if (isRetryFocused) TvAccentCyan else TvSurfaceVariant)
+                                .border(
+                                    width = if (isRetryFocused) 2.dp else 1.dp,
+                                    color = if (isRetryFocused) Color.White else Color.Transparent,
+                                    shape = RoundedCornerShape(10.dp)
+                                )
+                                .onFocusChanged { isRetryFocused = it.isFocused }
+                                .focusable()
+                                .onKeyEvent { keyEvent ->
+                                    if (keyEvent.type == KeyEventType.KeyDown) {
+                                        when (keyEvent.nativeKeyEvent.keyCode) {
+                                            android.view.KeyEvent.KEYCODE_DPAD_RIGHT -> {
+                                                try { vlcFocusRequester.requestFocus() } catch (_: Exception) {}
+                                                true
+                                            }
+                                            android.view.KeyEvent.KEYCODE_DPAD_LEFT,
+                                            android.view.KeyEvent.KEYCODE_DPAD_UP,
+                                            android.view.KeyEvent.KEYCODE_DPAD_DOWN -> true
+                                            android.view.KeyEvent.KEYCODE_DPAD_CENTER,
+                                            android.view.KeyEvent.KEYCODE_ENTER,
+                                            android.view.KeyEvent.KEYCODE_NUMPAD_ENTER,
+                                            android.view.KeyEvent.KEYCODE_BUTTON_A,
+                                            android.view.KeyEvent.KEYCODE_BUTTON_SELECT -> {
+                                                if (keyEvent.nativeKeyEvent.repeatCount == 0) onRetry()
+                                                true
+                                            }
+                                            else -> false
+                                        }
+                                    } else false
+                                }
+                                .clickable(
+                                    interactionSource = remember { MutableInteractionSource() },
+                                    indication = null
+                                ) { onRetry() }
+                                .padding(vertical = 11.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(
+                                "Retry",
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = if (isRetryFocused) TvBackground else Color.White
+                            )
+                        }
+
+                        Box(
+                            modifier = Modifier
+                                .weight(1.2f)
+                                .focusRequester(vlcFocusRequester)
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(if (isVlcFocused) TvBrandIndigo else TvBrandIndigo.copy(alpha = 0.75f))
+                                .border(
+                                    width = if (isVlcFocused) 2.dp else 1.dp,
+                                    color = if (isVlcFocused) Color.White else Color.Transparent,
+                                    shape = RoundedCornerShape(10.dp)
+                                )
+                                .onFocusChanged { isVlcFocused = it.isFocused }
+                                .focusable()
+                                .onKeyEvent { keyEvent ->
+                                    if (keyEvent.type == KeyEventType.KeyDown) {
+                                        when (keyEvent.nativeKeyEvent.keyCode) {
+                                            android.view.KeyEvent.KEYCODE_DPAD_LEFT -> {
+                                                try { retryFocusRequester.requestFocus() } catch (_: Exception) {}
+                                                true
+                                            }
+                                            android.view.KeyEvent.KEYCODE_DPAD_RIGHT -> {
+                                                try { closeFocusRequester.requestFocus() } catch (_: Exception) {}
+                                                true
+                                            }
+                                            android.view.KeyEvent.KEYCODE_DPAD_UP,
+                                            android.view.KeyEvent.KEYCODE_DPAD_DOWN -> true
+                                            android.view.KeyEvent.KEYCODE_DPAD_CENTER,
+                                            android.view.KeyEvent.KEYCODE_ENTER,
+                                            android.view.KeyEvent.KEYCODE_NUMPAD_ENTER,
+                                            android.view.KeyEvent.KEYCODE_BUTTON_A,
+                                            android.view.KeyEvent.KEYCODE_BUTTON_SELECT -> {
+                                                if (keyEvent.nativeKeyEvent.repeatCount == 0) onOpenExternalPlayer()
+                                                true
+                                            }
+                                            else -> false
+                                        }
+                                    } else false
+                                }
+                                .clickable(
+                                    interactionSource = remember { MutableInteractionSource() },
+                                    indication = null
+                                ) { onOpenExternalPlayer() }
+                                .padding(vertical = 11.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                androidx.compose.material3.Icon(
+                                    Icons.AutoMirrored.Filled.OpenInNew,
+                                    contentDescription = null,
+                                    tint = Color.White,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text("Open in VLC", fontSize = 13.sp, fontWeight = FontWeight.Bold, color = Color.White)
+                            }
+                        }
+
+                        Box(
+                            modifier = Modifier
+                                .weight(1f)
+                                .focusRequester(closeFocusRequester)
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(if (isCloseFocused) TvAccentRed else TvSurfaceVariant)
+                                .border(
+                                    width = if (isCloseFocused) 2.dp else 1.dp,
+                                    color = if (isCloseFocused) Color.White else Color.Transparent,
+                                    shape = RoundedCornerShape(10.dp)
+                                )
+                                .onFocusChanged { isCloseFocused = it.isFocused }
+                                .focusable()
+                                .onKeyEvent { keyEvent ->
+                                    if (keyEvent.type == KeyEventType.KeyDown) {
+                                        when (keyEvent.nativeKeyEvent.keyCode) {
+                                            android.view.KeyEvent.KEYCODE_DPAD_LEFT -> {
+                                                try { vlcFocusRequester.requestFocus() } catch (_: Exception) {}
+                                                true
+                                            }
+                                            android.view.KeyEvent.KEYCODE_DPAD_RIGHT,
+                                            android.view.KeyEvent.KEYCODE_DPAD_UP,
+                                            android.view.KeyEvent.KEYCODE_DPAD_DOWN -> true
+                                            android.view.KeyEvent.KEYCODE_DPAD_CENTER,
+                                            android.view.KeyEvent.KEYCODE_ENTER,
+                                            android.view.KeyEvent.KEYCODE_NUMPAD_ENTER,
+                                            android.view.KeyEvent.KEYCODE_BUTTON_A,
+                                            android.view.KeyEvent.KEYCODE_BUTTON_SELECT -> {
+                                                if (keyEvent.nativeKeyEvent.repeatCount == 0) onClose()
+                                                true
+                                            }
+                                            else -> false
+                                        }
+                                    } else false
+                                }
+                                .clickable(
+                                    interactionSource = remember { MutableInteractionSource() },
+                                    indication = null
+                                ) { onClose() }
+                                .padding(vertical = 11.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text("Close", fontSize = 13.sp, fontWeight = FontWeight.Bold, color = Color.White)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

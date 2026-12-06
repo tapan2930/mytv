@@ -26,6 +26,12 @@ import com.localcast.core.network.discovery.NsdDiscoverer
 import com.localcast.core.network.storage.LastPlayedMedia
 import com.localcast.core.network.storage.PlayedMediaItem
 import com.localcast.core.network.storage.SettingsRepository
+import com.localcast.core.network.update.AppRole
+import com.localcast.core.network.update.AppSelfInstaller
+import com.localcast.core.network.update.AppUpdateController
+import com.localcast.core.network.update.AppUpdateInfo
+import com.localcast.core.network.update.AppUpdateState
+import com.localcast.core.network.update.InstalledAppVersion
 import com.localcast.tv.installer.InstallEventsBus
 import com.localcast.tv.installer.TvPackageInstaller
 import com.localcast.tv.playback.TvPlayerManager
@@ -87,6 +93,21 @@ class TvMainViewModel(application: Application) : AndroidViewModel(application) 
     private val subnetFastProbe = com.localcast.core.network.discovery.SubnetFastProbe()
     private val httpClient by lazy { HttpClient(CIO) }
     private val apkDownloadManager by lazy { com.localcast.tv.installer.TvApkDownloadManager(application, httpClient) }
+    private val updateController = AppUpdateController(
+        context = application,
+        role = AppRole.CLIENT,
+        scope = viewModelScope,
+        installInvoker = { file ->
+            if (packageInstaller.installApk(file, application.packageName)) {
+                Result.success(Unit)
+            } else {
+                AppSelfInstaller.launchSystemInstallPrompt(application, file)
+            }
+        }
+    )
+
+    val installedAppVersion: InstalledAppVersion = updateController.installedVersion
+    val appUpdateState: StateFlow<AppUpdateState> = updateController.updateState
 
     private val _selectedTab = MutableStateFlow(TvTab.PLAYER)
     val selectedTab: StateFlow<TvTab> = _selectedTab.asStateFlow()
@@ -101,6 +122,7 @@ class TvMainViewModel(application: Application) : AndroidViewModel(application) 
     val audioTracks: StateFlow<List<com.localcast.tv.playback.AudioTrackInfo>> = playerManager.audioTracks
     val subtitleTracks: StateFlow<List<com.localcast.tv.playback.SubtitleTrackInfo>> = playerManager.subtitleTracks
     val mediaFormatInfo: StateFlow<com.localcast.tv.playback.MediaFormatInfo> = playerManager.mediaFormatInfo
+    val playbackError: StateFlow<String?> = playerManager.playbackError
 
     private val _playlist = MutableStateFlow<List<MediaItem>>(emptyList())
     val playlist: StateFlow<List<MediaItem>> = _playlist.asStateFlow()
@@ -1163,8 +1185,29 @@ class TvMainViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
+    fun checkForAppUpdate() {
+        updateController.checkForUpdate()
+    }
+
+    fun downloadAppUpdate(update: AppUpdateInfo) {
+        updateController.downloadUpdate(update)
+    }
+
+    fun installReadyAppUpdate() {
+        updateController.installReadyUpdate()
+    }
+
+    fun onAppResumed() {
+        updateController.onAppResumed()
+    }
+
+    fun dismissAppUpdate() {
+        updateController.cancelOrDismiss()
+    }
+
     override fun onCleared() {
         flushPlaybackProgress()
+        updateController.close()
         try {
             httpClient.close()
         } catch (_: Exception) {}

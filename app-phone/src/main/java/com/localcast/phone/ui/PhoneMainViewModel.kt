@@ -13,6 +13,11 @@ import com.localcast.core.model.PlaybackState
 import com.localcast.core.model.SocketMessage
 import com.localcast.core.network.NetworkUtils
 import com.localcast.core.network.storage.SettingsRepository
+import com.localcast.core.network.update.AppRole
+import com.localcast.core.network.update.AppUpdateController
+import com.localcast.core.network.update.AppUpdateInfo
+import com.localcast.core.network.update.AppUpdateState
+import com.localcast.core.network.update.InstalledAppVersion
 import com.localcast.phone.data.MediaRepository
 import com.localcast.phone.service.LocalServerForegroundService
 import com.localcast.phone.service.ServerStateHolder
@@ -47,6 +52,14 @@ class PhoneMainViewModel(application: Application) : AndroidViewModel(applicatio
 
     private val mediaRepository = MediaRepository(application)
     private val settingsRepository = SettingsRepository(application)
+    private val updateController = AppUpdateController(
+        context = application,
+        role = AppRole.SERVER,
+        scope = viewModelScope
+    )
+
+    val installedAppVersion: InstalledAppVersion = updateController.installedVersion
+    val appUpdateState: StateFlow<AppUpdateState> = updateController.updateState
 
     val isServerRunning: StateFlow<Boolean> = ServerStateHolder.isServerRunning
     val serverIp: StateFlow<String?> = ServerStateHolder.serverIp
@@ -383,5 +396,30 @@ class PhoneMainViewModel(application: Application) : AndroidViewModel(applicatio
             _serverPassword.value = password
             _toastMessage.value = "Settings saved! Restart server to apply."
         }
+    }
+
+    fun checkForAppUpdate() {
+        updateController.checkForUpdate()
+    }
+
+    fun downloadAppUpdate(update: AppUpdateInfo) {
+        updateController.downloadUpdate(update)
+    }
+
+    fun installReadyAppUpdate() {
+        updateController.installReadyUpdate()
+    }
+
+    fun onAppResumed() {
+        updateController.onAppResumed()
+    }
+
+    fun dismissAppUpdate() {
+        updateController.cancelOrDismiss()
+    }
+
+    override fun onCleared() {
+        updateController.close()
+        super.onCleared()
     }
 }

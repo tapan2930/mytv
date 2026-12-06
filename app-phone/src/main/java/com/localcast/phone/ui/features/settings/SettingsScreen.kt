@@ -62,6 +62,7 @@ import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.SettingsRemote
 import androidx.compose.material.icons.filled.SkipNext
 import androidx.compose.material.icons.filled.SkipPrevious
+import androidx.compose.material.icons.filled.SystemUpdate
 import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material.icons.filled.Tv
 import androidx.compose.material.icons.filled.Videocam
@@ -81,6 +82,7 @@ import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.NavigationBar
@@ -97,6 +99,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -114,10 +117,15 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.localcast.core.model.InstallStatus
 import com.localcast.core.model.MediaItem
 import com.localcast.core.model.MediaType
 import com.localcast.core.model.PlaybackCommand
+import com.localcast.core.network.update.AppUpdateState
+import com.localcast.core.network.update.AppVersionComparator
 import com.localcast.phone.ui.theme.AccentBlue
 import com.localcast.phone.ui.theme.AccentCyan
 import com.localcast.phone.ui.theme.AccentGreen
@@ -142,6 +150,19 @@ fun SettingsScreen(viewModel: PhoneMainViewModel) {
     val doAudios by viewModel.scanAudios.collectAsState(true)
     val doPhotos by viewModel.scanPhotos.collectAsState(true)
     val doDocs by viewModel.scanDocs.collectAsState(true)
+    val updateState by viewModel.appUpdateState.collectAsState()
+    val installedVersion = viewModel.installedAppVersion
+    val lifecycleOwner = LocalLifecycleOwner.current
+
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                viewModel.onAppResumed()
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
 
     var portText by remember(currentPort) { mutableStateOf(currentPort.toString()) }
     var passwordText by remember(currentPassword) { mutableStateOf(currentPassword) }
@@ -250,6 +271,204 @@ fun SettingsScreen(viewModel: PhoneMainViewModel) {
             Text("Save & Persist Settings")
         }
 
+        Spacer(modifier = Modifier.height(24.dp))
+
+        // App Updates Section
+        Text("App Updates", fontSize = 18.sp, fontWeight = FontWeight.Bold, color = TextPrimary)
+        Spacer(modifier = Modifier.height(10.dp))
+
+        Card(
+            colors = CardDefaults.cardColors(containerColor = DarkSurface),
+            shape = RoundedCornerShape(10.dp),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Column(modifier = Modifier.padding(16.dp)) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Icon(
+                            imageVector = Icons.Filled.SystemUpdate,
+                            contentDescription = null,
+                            tint = AccentCyan,
+                            modifier = Modifier.size(20.dp)
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text(
+                            text = "My TV Server",
+                            fontSize = 15.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = TextPrimary
+                        )
+                    }
+                    Surface(
+                        color = DarkSurfaceVariant,
+                        shape = RoundedCornerShape(6.dp)
+                    ) {
+                        Text(
+                            text = "v${installedVersion.versionName} (Build ${installedVersion.versionCode})",
+                            fontSize = 12.sp,
+                            color = AccentCyan,
+                            fontWeight = FontWeight.Medium,
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                        )
+                    }
+                }
+
+                Spacer(modifier = Modifier.height(10.dp))
+
+                when (val state = updateState) {
+                    AppUpdateState.Idle -> {
+                        Text(
+                            text = "Check GitHub Releases for the latest server update.",
+                            fontSize = 12.sp,
+                            color = TextSecondary
+                        )
+                    }
+                    AppUpdateState.Checking -> {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(16.dp),
+                                strokeWidth = 2.dp,
+                                color = AccentCyan
+                            )
+                            Spacer(modifier = Modifier.width(10.dp))
+                            Text("Checking for updates...", fontSize = 13.sp, color = AccentCyan)
+                        }
+                    }
+                    is AppUpdateState.UpToDate -> {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Icon(
+                                imageVector = Icons.Filled.CheckCircle,
+                                contentDescription = null,
+                                tint = AccentGreen,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text(
+                                text = "You're up to date (v${state.currentVersionName}).",
+                                fontSize = 13.sp,
+                                color = AccentGreen,
+                                fontWeight = FontWeight.Medium
+                            )
+                        }
+                    }
+                    is AppUpdateState.NoReleasesFound -> {
+                        Text(
+                            text = "No published releases found on GitHub yet.",
+                            fontSize = 13.sp,
+                            color = TextSecondary
+                        )
+                    }
+                    is AppUpdateState.UpdateAvailable -> {
+                        Text(
+                            text = "New version ${state.update.tagName} is available (${AppVersionComparator.formatFileSize(state.update.sizeBytes)}).",
+                            fontSize = 13.sp,
+                            color = AccentCyan,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                    }
+                    is AppUpdateState.Downloading -> {
+                        val pct = (state.progress * 100).toInt()
+                        Text(
+                            text = "Downloading ${state.update.tagName} • $pct% (${AppVersionComparator.formatFileSize(state.downloadedBytes)} / ${AppVersionComparator.formatFileSize(state.totalBytes)})",
+                            fontSize = 12.sp,
+                            color = AccentCyan
+                        )
+                        Spacer(modifier = Modifier.height(8.dp))
+                        LinearProgressIndicator(
+                            progress = { state.progress },
+                            modifier = Modifier.fillMaxWidth().height(6.dp).clip(RoundedCornerShape(3.dp)),
+                            color = AccentCyan,
+                            trackColor = DarkSurfaceVariant
+                        )
+                    }
+                    is AppUpdateState.Verifying -> {
+                        Text(
+                            text = "Verifying package checksum...",
+                            fontSize = 12.sp,
+                            color = AccentCyan
+                        )
+                        Spacer(modifier = Modifier.height(8.dp))
+                        LinearProgressIndicator(
+                            modifier = Modifier.fillMaxWidth().height(6.dp).clip(RoundedCornerShape(3.dp)),
+                            color = AccentCyan,
+                            trackColor = DarkSurfaceVariant
+                        )
+                    }
+                    is AppUpdateState.ReadyToInstall -> {
+                        Text(
+                            text = "Update ${state.update.tagName} is downloaded and verified.",
+                            fontSize = 13.sp,
+                            color = AccentGreen,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                    }
+                    is AppUpdateState.Error -> {
+                        Text(
+                            text = state.message,
+                            fontSize = 12.sp,
+                            color = AccentRed
+                        )
+                    }
+                }
+
+                Spacer(modifier = Modifier.height(14.dp))
+
+                when (val state = updateState) {
+                    is AppUpdateState.Downloading, is AppUpdateState.Verifying -> {
+                        OutlinedButton(
+                            onClick = { viewModel.dismissAppUpdate() },
+                            shape = RoundedCornerShape(8.dp),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text("Cancel Download", color = TextPrimary)
+                        }
+                    }
+                    is AppUpdateState.ReadyToInstall -> {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            Button(
+                                onClick = { viewModel.installReadyAppUpdate() },
+                                colors = ButtonDefaults.buttonColors(containerColor = AccentGreen),
+                                shape = RoundedCornerShape(8.dp),
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                Text(
+                                    text = if (state.needsUnknownSourcePermission) "Allow & Install" else "Install Update",
+                                    color = DarkBackground,
+                                    fontWeight = FontWeight.Bold
+                                )
+                            }
+                            OutlinedButton(
+                                onClick = { viewModel.checkForAppUpdate() },
+                                shape = RoundedCornerShape(8.dp)
+                            ) {
+                                Text("Recheck", color = TextPrimary)
+                            }
+                        }
+                    }
+                    else -> {
+                        Button(
+                            onClick = { viewModel.checkForAppUpdate() },
+                            enabled = updateState !is AppUpdateState.Checking,
+                            colors = ButtonDefaults.buttonColors(containerColor = AccentPrimary),
+                            shape = RoundedCornerShape(8.dp),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Icon(Icons.Filled.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text(if (updateState is AppUpdateState.Checking) "Checking..." else "Check for Updates")
+                        }
+                    }
+                }
+            }
+        }
+
         Spacer(modifier = Modifier.height(20.dp))
         Card(
             colors = CardDefaults.cardColors(containerColor = DarkSurface),
@@ -266,5 +485,200 @@ fun SettingsScreen(viewModel: PhoneMainViewModel) {
                 )
             }
         }
+    }
+
+    PhoneUpdatePromptDialog(
+        updateState = updateState,
+        onDownload = { viewModel.downloadAppUpdate(it) },
+        onInstall = { viewModel.installReadyAppUpdate() },
+        onDismiss = { viewModel.dismissAppUpdate() }
+    )
+}
+
+@Composable
+private fun PhoneUpdatePromptDialog(
+    updateState: AppUpdateState,
+    onDownload: (com.localcast.core.network.update.AppUpdateInfo) -> Unit,
+    onInstall: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    when (updateState) {
+        is AppUpdateState.UpdateAvailable -> {
+            val update = updateState.update
+            AlertDialog(
+                onDismissRequest = onDismiss,
+                containerColor = DarkSurface,
+                title = {
+                    Text(
+                        text = "Update Available (${update.tagName})",
+                        color = TextPrimary,
+                        fontWeight = FontWeight.Bold
+                    )
+                },
+                text = {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .verticalScroll(rememberScrollState())
+                    ) {
+                        Text(
+                            text = "Installed: v${updateState.currentVersionName}  •  New: ${update.tagName}",
+                            fontSize = 13.sp,
+                            color = AccentCyan,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                        if (update.sizeBytes > 0L) {
+                            Spacer(modifier = Modifier.height(4.dp))
+                            Text(
+                                text = "Download size: ${AppVersionComparator.formatFileSize(update.sizeBytes)}",
+                                fontSize = 12.sp,
+                                color = TextSecondary
+                            )
+                        }
+                        if (update.releaseNotes.isNotBlank()) {
+                            Spacer(modifier = Modifier.height(12.dp))
+                            Text(
+                                text = "What's New",
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = TextPrimary
+                            )
+                            Spacer(modifier = Modifier.height(4.dp))
+                            Text(
+                                text = update.releaseNotes,
+                                fontSize = 12.sp,
+                                color = TextSecondary
+                            )
+                        }
+                    }
+                },
+                confirmButton = {
+                    Button(
+                        onClick = { onDownload(update) },
+                        colors = ButtonDefaults.buttonColors(containerColor = AccentPrimary)
+                    ) {
+                        Text("Download Update")
+                    }
+                },
+                dismissButton = {
+                    TextButton(onClick = onDismiss) {
+                        Text("Later", color = TextSecondary)
+                    }
+                }
+            )
+        }
+        is AppUpdateState.Downloading -> {
+            val pct = (updateState.progress * 100).toInt()
+            AlertDialog(
+                onDismissRequest = {},
+                containerColor = DarkSurface,
+                title = {
+                    Text(
+                        text = "Downloading ${updateState.update.tagName}",
+                        color = TextPrimary,
+                        fontWeight = FontWeight.Bold
+                    )
+                },
+                text = {
+                    Column(modifier = Modifier.fillMaxWidth()) {
+                        LinearProgressIndicator(
+                            progress = { updateState.progress },
+                            modifier = Modifier.fillMaxWidth().height(8.dp).clip(RoundedCornerShape(4.dp)),
+                            color = AccentCyan,
+                            trackColor = DarkSurfaceVariant
+                        )
+                        Spacer(modifier = Modifier.height(10.dp))
+                        Text(
+                            text = "$pct% • ${AppVersionComparator.formatFileSize(updateState.downloadedBytes)} / ${AppVersionComparator.formatFileSize(updateState.totalBytes)}",
+                            fontSize = 13.sp,
+                            color = TextSecondary
+                        )
+                    }
+                },
+                confirmButton = {},
+                dismissButton = {
+                    TextButton(onClick = onDismiss) {
+                        Text("Cancel", color = AccentRed)
+                    }
+                }
+            )
+        }
+        is AppUpdateState.Verifying -> {
+            AlertDialog(
+                onDismissRequest = {},
+                containerColor = DarkSurface,
+                title = {
+                    Text(
+                        text = "Verifying Update",
+                        color = TextPrimary,
+                        fontWeight = FontWeight.Bold
+                    )
+                },
+                text = {
+                    Column(modifier = Modifier.fillMaxWidth()) {
+                        LinearProgressIndicator(
+                            modifier = Modifier.fillMaxWidth().height(8.dp).clip(RoundedCornerShape(4.dp)),
+                            color = AccentCyan,
+                            trackColor = DarkSurfaceVariant
+                        )
+                        Spacer(modifier = Modifier.height(10.dp))
+                        Text(
+                            text = "Checking APK integrity and signature...",
+                            fontSize = 13.sp,
+                            color = TextSecondary
+                        )
+                    }
+                },
+                confirmButton = {},
+                dismissButton = {
+                    TextButton(onClick = onDismiss) {
+                        Text("Cancel", color = AccentRed)
+                    }
+                }
+            )
+        }
+        is AppUpdateState.ReadyToInstall -> {
+            val needsPermission = updateState.needsUnknownSourcePermission
+            AlertDialog(
+                onDismissRequest = onDismiss,
+                containerColor = DarkSurface,
+                title = {
+                    Text(
+                        text = if (needsPermission) "Allow App Updates" else "Update Ready to Install",
+                        color = TextPrimary,
+                        fontWeight = FontWeight.Bold
+                    )
+                },
+                text = {
+                    Text(
+                        text = if (needsPermission) {
+                            "${updateState.update.tagName} has been downloaded and verified. Enable 'Allow from this source' in Settings to install the update."
+                        } else {
+                            "${updateState.update.tagName} has been downloaded and verified. Tap Install Now to update My TV Server."
+                        },
+                        fontSize = 13.sp,
+                        color = TextSecondary
+                    )
+                },
+                confirmButton = {
+                    Button(
+                        onClick = onInstall,
+                        colors = ButtonDefaults.buttonColors(containerColor = AccentGreen)
+                    ) {
+                        Text(
+                            text = if (needsPermission) "Open Settings" else "Install Now",
+                            color = DarkBackground,
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
+                },
+                dismissButton = {
+                    TextButton(onClick = onDismiss) {
+                        Text("Later", color = TextSecondary)
+                    }
+                }
+            )
+        }
+        else -> Unit
     }
 }

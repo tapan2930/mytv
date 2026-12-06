@@ -133,6 +133,7 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.zIndex
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.media3.ui.PlayerView
 import androidx.tv.material3.Text
@@ -220,13 +221,14 @@ fun TvStandbyScreen(
     val phoneLibrary by viewModel.phoneLibrary.collectAsState()
     val isLoadingLibrary by viewModel.isLoadingLibrary.collectAsState()
     val libraryError by viewModel.libraryError.collectAsState()
+    val activeServerHost by viewModel.activeServerHost.collectAsState()
     val isConnected = connState is ConnectionState.Connected
 
     var showCompletedInHistory by remember { mutableStateOf(true) }
     var selectedCategory by remember { mutableStateOf(LibraryCategory.ALL) }
     var activeActionTarget by remember { mutableStateOf<StandbyActionTarget?>(null) }
     var lastModalFocusKey by remember { mutableStateOf<String?>(null) }
-    var queueHasFocus by remember { mutableStateOf(false) }
+    val queueHasFocusRef = remember { booleanArrayOf(false) }
 
     val cardFocusRequesters = remember { mutableMapOf<String, FocusRequester>() }
     fun requesterFor(key: String): FocusRequester = cardFocusRequesters.getOrPut(key) { FocusRequester() }
@@ -256,8 +258,8 @@ fun TvStandbyScreen(
 
     // Keep focus inside the hub if the server clears the queue while a queue card was focused
     LaunchedEffect(playlist.size) {
-        if (playlist.isEmpty() && queueHasFocus && !isModalOpen) {
-            queueHasFocus = false
+        if (playlist.isEmpty() && queueHasFocusRef[0] && !isModalOpen) {
+            queueHasFocusRef[0] = false
             kotlinx.coroutines.delay(30)
             runCatching { hubFallbackFocusRequester.requestFocus() }
         }
@@ -295,15 +297,17 @@ fun TvStandbyScreen(
         if (showHub) {
             LazyColumn(
                 modifier = Modifier.fillMaxSize(),
-                contentPadding = PaddingValues(horizontal = 24.dp, vertical = 16.dp),
-                verticalArrangement = Arrangement.spacedBy(16.dp)
+                contentPadding = PaddingValues(vertical = 16.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
             ) {
                 resumeError?.let { err ->
                     item(key = "resume_error") {
                         Card(
                             colors = CardDefaults.cardColors(containerColor = TvAccentRed.copy(alpha = 0.2f)),
                             shape = RoundedCornerShape(8.dp),
-                            modifier = Modifier.fillMaxWidth()
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 24.dp)
                         ) {
                             Row(
                                 modifier = Modifier
@@ -334,7 +338,7 @@ fun TvStandbyScreen(
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(bottom = 2.dp),
+                            .padding(horizontal = 24.dp, vertical = 2.dp),
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically
                     ) {
@@ -431,7 +435,7 @@ fun TvStandbyScreen(
                             Row(
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .padding(bottom = 10.dp),
+                                    .padding(start = 24.dp, end = 24.dp, bottom = 4.dp),
                                 horizontalArrangement = Arrangement.SpaceBetween,
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
@@ -460,6 +464,7 @@ fun TvStandbyScreen(
                             }
 
                             LazyRow(
+                                contentPadding = PaddingValues(horizontal = 24.dp, vertical = 8.dp),
                                 horizontalArrangement = Arrangement.spacedBy(14.dp),
                                 modifier = Modifier.fillMaxWidth()
                             ) {
@@ -472,7 +477,7 @@ fun TvStandbyScreen(
                                         thumbnailUrl = viewModel.getQueueThumbnailUrl(qItem.id),
                                         focusRequester = requesterFor(key),
                                         isFocusable = isBackgroundFocusable,
-                                        onFocusedChanged = { focused -> queueHasFocus = focused },
+                                        onFocusedChanged = { focused -> queueHasFocusRef[0] = focused },
                                         onPlay = { viewModel.playPlaylistIndex(idx) },
                                         onOpenActions = {
                                             lastModalFocusKey = key
@@ -492,7 +497,7 @@ fun TvStandbyScreen(
                             Row(
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .padding(bottom = 10.dp),
+                                    .padding(start = 24.dp, end = 24.dp, bottom = 4.dp),
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.spacedBy(8.dp)
                             ) {
@@ -511,6 +516,7 @@ fun TvStandbyScreen(
                             }
 
                             LazyRow(
+                                contentPadding = PaddingValues(horizontal = 24.dp, vertical = 8.dp),
                                 horizontalArrangement = Arrangement.spacedBy(14.dp),
                                 modifier = Modifier.fillMaxWidth()
                             ) {
@@ -518,6 +524,7 @@ fun TvStandbyScreen(
                                     val key = "pin_${mediaItem.id}_${mediaItem.serverId}"
                                     TvPlayedMediaCard(
                                         item = mediaItem,
+                                        activeServerHost = activeServerHost,
                                         viewModel = viewModel,
                                         isResuming = isResuming,
                                         isFocusable = isBackgroundFocusable,
@@ -537,17 +544,20 @@ fun TvStandbyScreen(
                 resumeItem?.let { item ->
                     item(key = "resume_hero_${item.id}") {
                         val heroKey = "hero_${item.id}_${item.serverId}"
-                        TvResumeHeroCard(
-                            item = item,
-                            viewModel = viewModel,
-                            isResuming = isResuming,
-                            isFocusable = isBackgroundFocusable,
-                            optionsFocusRequester = requesterFor(heroKey),
-                            onOpenActions = {
-                                lastModalFocusKey = heroKey
-                                activeActionTarget = StandbyActionTarget.HistoryTarget(item, heroKey)
-                            }
-                        )
+                        Box(modifier = Modifier.padding(horizontal = 24.dp)) {
+                            TvResumeHeroCard(
+                                item = item,
+                                activeServerHost = activeServerHost,
+                                viewModel = viewModel,
+                                isResuming = isResuming,
+                                isFocusable = isBackgroundFocusable,
+                                optionsFocusRequester = requesterFor(heroKey),
+                                onOpenActions = {
+                                    lastModalFocusKey = heroKey
+                                    activeActionTarget = StandbyActionTarget.HistoryTarget(item, heroKey)
+                                }
+                            )
+                        }
                     }
                 }
 
@@ -558,7 +568,7 @@ fun TvStandbyScreen(
                             Row(
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .padding(bottom = 10.dp),
+                                    .padding(start = 24.dp, end = 24.dp, bottom = 4.dp),
                                 horizontalArrangement = Arrangement.SpaceBetween,
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
@@ -575,6 +585,7 @@ fun TvStandbyScreen(
                                 )
                             }
                             LazyRow(
+                                contentPadding = PaddingValues(horizontal = 24.dp, vertical = 8.dp),
                                 horizontalArrangement = Arrangement.spacedBy(14.dp),
                                 modifier = Modifier.fillMaxWidth()
                             ) {
@@ -582,6 +593,7 @@ fun TvStandbyScreen(
                                     val key = "hist_${mediaItem.id}_${mediaItem.serverId}"
                                     TvPlayedMediaCard(
                                         item = mediaItem,
+                                        activeServerHost = activeServerHost,
                                         viewModel = viewModel,
                                         isResuming = isResuming,
                                         isFocusable = isBackgroundFocusable,
@@ -600,7 +612,9 @@ fun TvStandbyScreen(
                         Surface(
                             color = TvSurfaceVariant.copy(alpha = 0.5f),
                             shape = RoundedCornerShape(10.dp),
-                            modifier = Modifier.fillMaxWidth()
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 24.dp)
                         ) {
                             Text(
                                 text = "All recent items are completed. Switch to \"All History\" above to view them.",
@@ -615,7 +629,7 @@ fun TvStandbyScreen(
                 // 5. Phone Library Browser (Pull Mode via /api/media/list)
                 if (isConnected || phoneLibrary.isNotEmpty()) {
                     item(key = "phone_library_header") {
-                        Column(modifier = Modifier.padding(top = 6.dp)) {
+                        Column(modifier = Modifier.padding(start = 24.dp, end = 24.dp, top = 6.dp)) {
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
                                 horizontalArrangement = Arrangement.SpaceBetween,
@@ -677,7 +691,7 @@ fun TvStandbyScreen(
                             Row(
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .padding(vertical = 20.dp),
+                                    .padding(horizontal = 24.dp, vertical = 20.dp),
                                 horizontalArrangement = Arrangement.Center,
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
@@ -695,7 +709,9 @@ fun TvStandbyScreen(
                             Surface(
                                 color = TvAccentRed.copy(alpha = 0.14f),
                                 shape = RoundedCornerShape(10.dp),
-                                modifier = Modifier.fillMaxWidth()
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 24.dp)
                             ) {
                                 Row(
                                     modifier = Modifier
@@ -720,7 +736,9 @@ fun TvStandbyScreen(
                             Surface(
                                 color = TvSurfaceVariant.copy(alpha = 0.5f),
                                 shape = RoundedCornerShape(10.dp),
-                                modifier = Modifier.fillMaxWidth()
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 24.dp)
                             ) {
                                 Row(
                                     modifier = Modifier
@@ -756,7 +774,9 @@ fun TvStandbyScreen(
                             key = { rowIdx, rowItems -> "lib_row_${selectedCategory.name}_${rowIdx}_${rowItems.firstOrNull()?.id.orEmpty()}" }
                         ) { rowIdx, rowItems ->
                             Row(
-                                modifier = Modifier.fillMaxWidth(),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 24.dp, vertical = 2.dp),
                                 horizontalArrangement = Arrangement.spacedBy(14.dp)
                             ) {
                                 rowItems.forEachIndexed { colIdx, libItem ->
@@ -1119,8 +1139,8 @@ private fun StandbyChipButton(
 ) {
     var isFocused by remember { mutableStateOf(false) }
     val scale by animateFloatAsState(
-        targetValue = if (isFocused) 1.06f else 1.0f,
-        animationSpec = spring(dampingRatio = 0.72f, stiffness = Spring.StiffnessMediumLow),
+        targetValue = if (isFocused) 1.03f else 1.0f,
+        animationSpec = tween(durationMillis = 100, easing = FastOutSlowInEasing),
         label = "standby_chip_scale"
     )
     val bgColor = when {
@@ -1138,6 +1158,7 @@ private fun StandbyChipButton(
 
     Box(
         modifier = Modifier
+            .zIndex(if (isFocused) 1f else 0f)
             .then(if (focusRequester != null) Modifier.focusRequester(focusRequester) else Modifier)
             .graphicsLayer {
                 scaleX = scale
@@ -1145,7 +1166,7 @@ private fun StandbyChipButton(
             }
             .clip(RoundedCornerShape(8.dp))
             .background(bgColor)
-            .border(width = if (isFocused) 2.dp else 1.dp, color = borderColor, shape = RoundedCornerShape(8.dp))
+            .border(width = 1.5.dp, color = borderColor, shape = RoundedCornerShape(8.dp))
             .onFocusChanged { isFocused = it.isFocused }
             .focusable(isFocusable)
             .onKeyEvent { keyEvent ->
@@ -1202,6 +1223,7 @@ fun TvResumeHeroCard(
     item: PlayedMediaItem,
     viewModel: TvMainViewModel,
     isResuming: Boolean,
+    activeServerHost: String? = null,
     isFocusable: Boolean = true,
     optionsFocusRequester: FocusRequester? = null,
     onOpenActions: () -> Unit = {}
@@ -1218,13 +1240,7 @@ fun TvResumeHeroCard(
     }
 
     val isCardFocused = isResumeFocused || isRestartFocused || isOptionsFocused
-    val cardScale by animateFloatAsState(
-        targetValue = if (isCardFocused) 1.02f else 1.0f,
-        animationSpec = tween(durationMillis = 110, easing = FastOutSlowInEasing),
-        label = "hero_scale"
-    )
 
-    val activeServerHost by viewModel.activeServerHost.collectAsState()
     val host = activeServerHost?.takeIf { it.isNotBlank() }
         ?: item.serverHost.ifBlank { "127.0.0.1" }
     val port = if (viewModel.connectedPort > 0) viewModel.connectedPort else 8844
@@ -1240,28 +1256,24 @@ fun TvResumeHeroCard(
     val timeLeftText = if (timeLeftSec >= 60) "${timeLeftSec / 60}m left" else "${timeLeftSec}s left"
 
     val resumeScale by animateFloatAsState(
-        targetValue = if (isResumeFocused) 1.08f else 1.0f,
-        animationSpec = tween(durationMillis = 110, easing = FastOutSlowInEasing),
+        targetValue = if (isResumeFocused) 1.04f else 1.0f,
+        animationSpec = tween(durationMillis = 100, easing = FastOutSlowInEasing),
         label = "hero_resume_scale"
     )
     val restartScale by animateFloatAsState(
-        targetValue = if (isRestartFocused) 1.08f else 1.0f,
-        animationSpec = tween(durationMillis = 110, easing = FastOutSlowInEasing),
+        targetValue = if (isRestartFocused) 1.04f else 1.0f,
+        animationSpec = tween(durationMillis = 100, easing = FastOutSlowInEasing),
         label = "hero_restart_scale"
     )
 
     Box(
         modifier = Modifier
             .fillMaxWidth()
-            .graphicsLayer {
-                scaleX = cardScale
-                scaleY = cardScale
-            }
             .clip(RoundedCornerShape(14.dp))
             .background(TvSurfaceVariant.copy(alpha = 0.95f))
             .border(
-                width = if (isCardFocused) 2.dp else 1.dp,
-                color = if (isCardFocused) Color.White.copy(alpha = 0.4f) else Color.White.copy(alpha = 0.12f),
+                width = 1.5.dp,
+                color = if (isCardFocused) Color.White.copy(alpha = 0.45f) else Color.White.copy(alpha = 0.12f),
                 shape = RoundedCornerShape(14.dp)
             )
             .padding(16.dp)
@@ -1653,18 +1665,18 @@ fun TvPlayedMediaCard(
     item: PlayedMediaItem,
     viewModel: TvMainViewModel,
     isResuming: Boolean,
+    activeServerHost: String? = null,
     isFocusable: Boolean = true,
     focusRequester: FocusRequester? = null,
     onOpenActions: () -> Unit = {}
 ) {
     var isFocused by remember { mutableStateOf(false) }
     val cardScale by animateFloatAsState(
-        targetValue = if (isFocused) 1.06f else 1.0f,
-        animationSpec = tween(durationMillis = 110, easing = FastOutSlowInEasing),
+        targetValue = if (isFocused) 1.025f else 1.0f,
+        animationSpec = tween(durationMillis = 100, easing = FastOutSlowInEasing),
         label = "item_scale"
     )
 
-    val activeServerHost by viewModel.activeServerHost.collectAsState()
     val host = activeServerHost?.takeIf { it.isNotBlank() }
         ?: item.serverHost.ifBlank { "127.0.0.1" }
     val port = if (viewModel.connectedPort > 0) viewModel.connectedPort else 8844
@@ -1680,16 +1692,17 @@ fun TvPlayedMediaCard(
     Column(
         modifier = Modifier
             .width(175.dp)
+            .zIndex(if (isFocused) 1f else 0f)
             .then(if (focusRequester != null) Modifier.focusRequester(focusRequester) else Modifier)
             .graphicsLayer {
                 scaleX = cardScale
                 scaleY = cardScale
             }
             .clip(RoundedCornerShape(12.dp))
-            .background(TvSurfaceVariant.copy(alpha = 0.85f))
+            .background(if (isFocused) TvSurfaceVariant else TvSurfaceVariant.copy(alpha = 0.85f))
             .border(
-                width = if (isFocused) 2.5.dp else 1.dp,
-                color = if (isFocused) Color.White else if (item.isPinned) TvAccentCyan.copy(alpha = 0.4f) else Color.White.copy(alpha = 0.12f),
+                width = 2.dp,
+                color = if (isFocused) Color.White else if (item.isPinned) TvAccentCyan.copy(alpha = 0.45f) else Color.White.copy(alpha = 0.12f),
                 shape = RoundedCornerShape(12.dp)
             )
             .onFocusChanged { isFocused = it.isFocused }
@@ -1831,8 +1844,8 @@ private fun TvQueueCard(
 ) {
     var isFocused by remember { mutableStateOf(false) }
     val scale by animateFloatAsState(
-        targetValue = if (isFocused) 1.06f else 1.0f,
-        animationSpec = tween(durationMillis = 110, easing = FastOutSlowInEasing),
+        targetValue = if (isFocused) 1.025f else 1.0f,
+        animationSpec = tween(durationMillis = 100, easing = FastOutSlowInEasing),
         label = "standby_queue_scale"
     )
     val durSec = (item.durationMs / 1000).coerceAtLeast(0L)
@@ -1841,15 +1854,16 @@ private fun TvQueueCard(
     Column(
         modifier = Modifier
             .width(175.dp)
+            .zIndex(if (isFocused) 1f else 0f)
             .focusRequester(focusRequester)
             .graphicsLayer {
                 scaleX = scale
                 scaleY = scale
             }
             .clip(RoundedCornerShape(12.dp))
-            .background(if (isActive) TvBrandIndigo.copy(alpha = 0.28f) else TvSurfaceVariant.copy(alpha = 0.85f))
+            .background(if (isActive) TvBrandIndigo.copy(alpha = 0.28f) else if (isFocused) TvSurfaceVariant else TvSurfaceVariant.copy(alpha = 0.85f))
             .border(
-                width = if (isFocused) 2.5.dp else 1.dp,
+                width = 2.dp,
                 color = if (isFocused) Color.White else if (isActive) TvAccentCyan else Color.White.copy(alpha = 0.12f),
                 shape = RoundedCornerShape(12.dp)
             )
@@ -1939,8 +1953,8 @@ private fun TvLibraryMediaCard(
 ) {
     var isFocused by remember { mutableStateOf(false) }
     val scale by animateFloatAsState(
-        targetValue = if (isFocused) 1.04f else 1.0f,
-        animationSpec = tween(durationMillis = 110, easing = FastOutSlowInEasing),
+        targetValue = if (isFocused) 1.025f else 1.0f,
+        animationSpec = tween(durationMillis = 100, easing = FastOutSlowInEasing),
         label = "library_card_scale"
     )
     val durSec = (item.durationMs / 1000).coerceAtLeast(0L)
@@ -1952,15 +1966,16 @@ private fun TvLibraryMediaCard(
 
     Column(
         modifier = modifier
+            .zIndex(if (isFocused) 1f else 0f)
             .focusRequester(focusRequester)
             .graphicsLayer {
                 scaleX = scale
                 scaleY = scale
             }
             .clip(RoundedCornerShape(12.dp))
-            .background(TvSurfaceVariant.copy(alpha = 0.85f))
+            .background(if (isFocused) TvSurfaceVariant else TvSurfaceVariant.copy(alpha = 0.85f))
             .border(
-                width = if (isFocused) 2.5.dp else 1.dp,
+                width = 2.dp,
                 color = if (isFocused) Color.White else Color.White.copy(alpha = 0.12f),
                 shape = RoundedCornerShape(12.dp)
             )
