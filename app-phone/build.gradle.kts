@@ -6,7 +6,7 @@ plugins {
 }
 
 android {
-    namespace = "com.localcast.phone"
+    namespace = "pro.tapan.mytv.phone"
     compileSdk = 35
 
     defaultConfig {

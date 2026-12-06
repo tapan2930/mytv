@@ -19,7 +19,7 @@ dependencyResolutionManagement {
     }
 }
 
-rootProject.name = "LocalCast"
+rootProject.name = "My TV"
 include(":core:model")
 include(":core:network")
 include(":app-phone")

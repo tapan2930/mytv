@@ -280,8 +280,8 @@ jobs:
           "${APKSIGNER}" verify --print-certs "${CLIENT_SRC}"
 
           mkdir -p release-assets
-          SERVER_ASSET="localcast-server-v${VERSION_NAME}-b${VERSION_CODE}.apk"
-          CLIENT_ASSET="localcast-client-v${VERSION_NAME}-b${VERSION_CODE}.apk"
+          SERVER_ASSET="mytv-server-v${VERSION_NAME}-b${VERSION_CODE}.apk"
+          CLIENT_ASSET="mytv-client-v${VERSION_NAME}-b${VERSION_CODE}.apk"
 
           cp "${SERVER_SRC}" "release-assets/${SERVER_ASSET}"
           cp "${CLIENT_SRC}" "release-assets/${CLIENT_ASSET}"
@@ -295,7 +295,7 @@ jobs:
       - name: Upload build artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: localcast-release-${{ needs.prepare.outputs.version_name }}
+          name: mytv-release-${{ needs.prepare.outputs.version_name }}
           path: release-assets/*
           retention-days: 30
 
@@ -304,13 +304,13 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ needs.prepare.outputs.tag }}
-          name: LocalCast ${{ needs.prepare.outputs.tag }}
+          name: My TV ${{ needs.prepare.outputs.tag }}
           prerelease: ${{ needs.prepare.outputs.is_prerelease }}
           generate_release_notes: true
           body: |
             ### Release Artifacts
-            - **Server (Phone)** (`pro.tapan.mytvServer`): `localcast-server-v${{ needs.prepare.outputs.version_name }}-b${{ needs.prepare.outputs.version_code }}.apk`
-            - **Client (Android TV)** (`pro.tapan.mytvClient`): `localcast-client-v${{ needs.prepare.outputs.version_name }}-b${{ needs.prepare.outputs.version_code }}.apk`
+            - **Server (Phone)** (`pro.tapan.mytvServer`): `mytv-server-v${{ needs.prepare.outputs.version_name }}-b${{ needs.prepare.outputs.version_code }}.apk`
+            - **Client (Android TV)** (`pro.tapan.mytvClient`): `mytv-client-v${{ needs.prepare.outputs.version_name }}-b${{ needs.prepare.outputs.version_code }}.apk`
             - **Version**: `${{ needs.prepare.outputs.version_name }}` (build `${{ needs.prepare.outputs.version_code }}`)
 
             Verify checksums with:

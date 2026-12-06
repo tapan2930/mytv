@@ -5,7 +5,7 @@ plugins {
 }
 
 android {
-    namespace = "com.localcast.core.model"
+    namespace = "pro.tapan.mytv.core.model"
     compileSdk = 35
 
     defaultConfig {

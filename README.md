@@ -1,6 +1,6 @@
-# LocalCast (My TV)
+# My TV
 
-**LocalCast** is a local-network media casting, remote control, and APK sideloading suite for Android phones and Android TV—requiring no internet connection, cloud relay, or Google Cast / Play Services.
+**My TV** is a local-network media casting, remote control, and APK sideloading suite for Android phones and Android TV—requiring no internet connection, cloud relay, or Google Cast / Play Services.
 
 The repository contains two companion Android apps and two shared core modules:
 
@@ -41,34 +41,34 @@ The repository contains two companion Android apps and two shared core modules:
 
 | Module | Namespace / App ID | Min / Target SDK | Key Responsibilities |
 | :--- | :--- | :--- | :--- |
-| `:app-phone` | `com.localcast.phone` / `pro.tapan.mytvServer` | 26 / 35 | Foreground server service, Quick Settings tile, `MediaStore` scanner, phone UI & remote |
-| `:app-tv` | `com.localcast.tv` / `pro.tapan.mytvClient` | 26 / 35 | Leanback UI, Media3 ExoPlayer (`TvPlayerManager`), `TvApkDownloadManager`, `TvPackageInstaller` |
-| `:core:network` | `com.localcast.core.network` | 24 / 35 | `LocalHttpServer`, `LocalTvClient`, `NsdAdvertiser`/`NsdDiscoverer`, `SubnetFastProbe`, `SettingsRepository` |
-| `:core:model` | `com.localcast.core.model` | 24 / 35 | `MediaItem`, `DeviceSpecs`, `PlaybackState`, `PlaybackCommand`, `PlaylistCommand`, `SocketMessage` |
+| `:app-phone` | `pro.tapan.mytv.phone` / `pro.tapan.mytvServer` | 26 / 35 | Foreground server service, Quick Settings tile, `MediaStore` scanner, phone UI & remote |
+| `:app-tv` | `pro.tapan.mytv.tv` / `pro.tapan.mytvClient` | 26 / 35 | Leanback UI, Media3 ExoPlayer (`TvPlayerManager`), `TvApkDownloadManager`, `TvPackageInstaller` |
+| `:core:network` | `pro.tapan.mytv.core.network` | 24 / 35 | `LocalHttpServer`, `LocalTvClient`, `NsdAdvertiser`/`NsdDiscoverer`, `SubnetFastProbe`, `SettingsRepository` |
+| `:core:model` | `pro.tapan.mytv.core.model` | 24 / 35 | `MediaItem`, `DeviceSpecs`, `PlaybackState`, `PlaybackCommand`, `PlaylistCommand`, `SocketMessage` |
 
 ---
 
 ## Network Architecture & Protocols
 
-LocalCast operates entirely over local Wi-Fi or Ethernet LAN (cleartext HTTP/WebSockets on local interfaces) using three protocol layers: **Discovery**, **Control & Sync (WebSocket)**, and **Media/APK Transfer (HTTP)**.
+My TV operates entirely over local Wi-Fi or Ethernet LAN (cleartext HTTP/WebSockets on local interfaces) using three protocol layers: **Discovery**, **Control & Sync (WebSocket)**, and **Media/APK Transfer (HTTP)**.
 
 ### Ports Overview
 
 | Port | Transport | Protocol | Purpose |
 | :--- | :--- | :--- | :--- |
-| `5353` | UDP Multicast | **mDNS / DNS-SD** | Primary zero-config service advertisement & discovery (`_localcast._tcp`) |
-| `8845` | UDP Broadcast | **LocalCast UDP Beacon** | Fallback discovery broadcast to `255.255.255.255` when routers filter mDNS |
+| `5353` | UDP Multicast | **mDNS / DNS-SD** | Primary zero-config service advertisement & discovery (`_mytv._tcp`) |
+| `8845` | UDP Broadcast | **My TV UDP Beacon** | Fallback discovery broadcast to `255.255.255.255` when routers filter mDNS |
 | `8844` *(default)* | TCP | **HTTP/1.1 & WebSocket** | Embedded Ktor CIO server for REST APIs, byte-range streaming, APK transfer, and `/ws` |
 
 ---
 
 ### 1. Service Discovery Protocols
 
-Home routers and mesh Wi-Fi networks frequently block or drop multicast mDNS packets. To keep discovery reliable, LocalCast combines three mechanisms in `core/network`:
+Home routers and mesh Wi-Fi networks frequently block or drop multicast mDNS packets. To keep discovery reliable, My TV combines three mechanisms in `core/network`:
 
 #### A. mDNS / DNS-SD (`NsdAdvertiser` & `NsdDiscoverer`)
-- Uses Android's `NsdManager` (`NsdManager.PROTOCOL_DNS_SD`) with service type **`_localcast._tcp`**.
-- The phone advertises `LocalCast-<first 8 chars of deviceName>` on the active server port (default `8844`) with DNS-SD TXT attributes:
+- Uses Android's `NsdManager` (`NsdManager.PROTOCOL_DNS_SD`) with service type **`_mytv._tcp`**.
+- The phone advertises `MyTV-<first 8 chars of deviceName>` on the active server port (default `8844`) with DNS-SD TXT attributes:
   - `deviceName`
   - `deviceId`
 - Both phone and TV acquire a `WifiManager.MulticastLock` so the Wi-Fi hardware does not filter out multicast discovery frames.
@@ -79,7 +79,7 @@ Home routers and mesh Wi-Fi networks frequently block or drop multicast mDNS pac
 - Every **2,000 ms**, the phone broadcasts a UTF-8 JSON datagram to `255.255.255.255:8845`:
   ```json
   {
-    "service": "LocalCast",
+    "service": "MyTV",
     "name": "Pixel 8",
     "port": 8844,
     "ip": "192.168.1.42"
@@ -91,7 +91,7 @@ Home routers and mesh Wi-Fi networks frequently block or drop multicast mDNS pac
 - Triggered on demand from the TV connection screen when neither mDNS nor UDP broadcast reaches the TV (e.g., AP client isolation with allowed unicast).
 - Scans `.1` through `.254` on the device's `/24` subnet with bounded concurrency (`Semaphore(32)`):
   1. Opens a TCP socket to `<ip>:8844` with a `600 ms` timeout.
-  2. If the port is open, requests `GET http://<ip>:8844/api/status` (`800 ms` timeout) and verifies `"service": "LocalCastPhoneServer"`.
+  2. If the port is open, requests `GET http://<ip>:8844/api/status` (`800 ms` timeout) and verifies `"service": "MyTvPhoneServer"`.
 
 ---
 
@@ -139,7 +139,7 @@ The phone runs an embedded Ktor CIO server (`LocalHttpServer`) bound to `0.0.0.0
 
 | Method & Path | Auth | Protocol Details |
 | :--- | :--- | :--- |
-| `GET /api/status` | None | Returns `{"status": "online", "service": "LocalCastPhoneServer", "deviceName": "..."}` for probe verification |
+| `GET /api/status` | None | Returns `{"status": "online", "service": "MyTvPhoneServer", "deviceName": "..."}` for probe verification |
 | `GET /api/media/list?type=...` | Bearer / `X-Auth-Token` | Returns JSON `List<MediaItem>`; optional `type` filter (`ALL`, `VIDEO`, `AUDIO`, `IMAGE`, `DOCUMENT`) |
 | `GET /api/media/stream/{id}` | None | Serves the media file with `Accept-Ranges: bytes` and **HTTP 206 Partial Content** support for ExoPlayer seeking |
 | `GET /api/media/thumbnail/{id}?timeMs=...` | None | Extracts a scaled `320×180` JPEG frame via `MediaMetadataRetriever` (cached in a 64-entry `LruCache`, `max-age=86400`) or serves images directly |
@@ -189,4 +189,4 @@ Release builds require signing credentials configured either via environment var
 ## CI/CD Workflows
 
 - **CI ([`.github/workflows/ci.yml`](.github/workflows/ci.yml))**: Runs on pushes to `main` and on pull requests, assembling debug APKs for both `:app-phone` and `:app-tv`.
-- **Release ([`.github/workflows/release.yml`](.github/workflows/release.yml))**: Triggered by SemVer tags (`v*.*.*`) or manual `workflow_dispatch`. Computes a monotonic `versionCode`, builds and signs release APKs, verifies signatures with `apksigner`, generates `SHA256SUMS.txt`, and publishes a GitHub Release with `localcast-server-v<version>-b<code>.apk` and `localcast-client-v<version>-b<code>.apk`.
+- **Release ([`.github/workflows/release.yml`](.github/workflows/release.yml))**: Triggered by SemVer tags (`v*.*.*`) or manual `workflow_dispatch`. Computes a monotonic `versionCode`, builds and signs release APKs, verifies signatures with `apksigner`, generates `SHA256SUMS.txt`, and publishes a GitHub Release with `mytv-server-v<version>-b<code>.apk` and `mytv-client-v<version>-b<code>.apk`.
