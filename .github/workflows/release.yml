@@ -1,0 +1,311 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v[0-9]*.[0-9]*.[0-9]*'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Explicit SemVer version without v prefix (e.g. 1.0.3 or 1.1.0-rc.1). Leave empty to auto-bump.'
+        required: false
+        type: string
+      bump:
+        description: 'Auto-bump level when version is empty'
+        required: false
+        default: 'patch'
+        type: choice
+        options:
+          - patch
+          - minor
+          - major
+      prerelease:
+        description: 'Mark GitHub Release as prerelease (auto-enabled if version has -suffix)'
+        required: false
+        default: false
+        type: boolean
+      dry_run:
+        description: 'Build and verify signed APKs without creating a Git tag or GitHub Release'
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  prepare:
+    name: Prepare Version & Tag
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.resolve.outputs.tag }}
+      version_name: ${{ steps.resolve.outputs.version_name }}
+      version_code: ${{ steps.resolve.outputs.version_code }}
+      is_prerelease: ${{ steps.resolve.outputs.is_prerelease }}
+      dry_run: ${{ steps.resolve.outputs.dry_run }}
+      ref: ${{ steps.resolve.outputs.ref }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Resolve version, validate SemVer, and tag if manual dispatch
+        id: resolve
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          SEMVER_RE='^v?(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-([0-9A-Za-z.-]+))?$'
+          DRY_RUN="false"
+
+          if [[ "${GITHUB_EVENT_NAME}" == "push" ]]; then
+            RAW_VERSION="${GITHUB_REF_NAME}"
+            if [[ ! "${RAW_VERSION}" =~ ^v ]]; then
+              echo "::error::Tag must start with 'v' (got: ${RAW_VERSION})"
+              exit 1
+            fi
+          else
+            DRY_RUN="${{ inputs.dry_run }}"
+            INPUT_VERSION="${{ inputs.version }}"
+            if [[ -n "${INPUT_VERSION}" ]]; then
+              RAW_VERSION="${INPUT_VERSION#v}"
+            else
+              LATEST_TAG="$(git tag -l 'v[0-9]*.[0-9]*.[0-9]*' --sort=-v:refname | head -n1 || true)"
+              if [[ -n "${LATEST_TAG}" ]]; then
+                BASE="${LATEST_TAG#v}"
+              else
+                BASE="$(grep -E '^APP_VERSION_NAME=' gradle.properties | cut -d'=' -f2 | tr -d '[:space:]')"
+              fi
+              BASE="${BASE%%-*}"
+              IFS='.' read -r MAJ MIN PAT <<< "${BASE}"
+              case "${{ inputs.bump }}" in
+                major) MAJ=$((MAJ + 1)); MIN=0; PAT=0 ;;
+                minor) MIN=$((MIN + 1)); PAT=0 ;;
+                patch) PAT=$((PAT + 1)) ;;
+                *) echo "::error::Unknown bump type"; exit 1 ;;
+              esac
+              RAW_VERSION="${MAJ}.${MIN}.${PAT}"
+            fi
+          fi
+
+          if [[ ! "${RAW_VERSION}" =~ ${SEMVER_RE} ]]; then
+            echo "::error::Invalid SemVer version '${RAW_VERSION}'. Expected vMAJOR.MINOR.PATCH[-prerelease]."
+            exit 1
+          fi
+
+          MAJOR="${BASH_REMATCH[1]}"
+          MINOR="${BASH_REMATCH[2]}"
+          PATCH="${BASH_REMATCH[3]}"
+          PRERELEASE="${BASH_REMATCH[5]:-}"
+
+          VERSION_NAME="${MAJOR}.${MINOR}.${PATCH}"
+          if [[ -n "${PRERELEASE}" ]]; then
+            VERSION_NAME="${VERSION_NAME}-${PRERELEASE}"
+          fi
+          TAG="v${VERSION_NAME}"
+
+          # Compute strictly monotonic Android versionCode:
+          # Stable builds use stage=99; prereleases use 1..98 (or 0 if no numeric suffix).
+          if [[ -z "${PRERELEASE}" ]]; then
+            STAGE=99
+            IS_PRERELEASE="false"
+          else
+            IS_PRERELEASE="true"
+            if [[ "${PRERELEASE}" =~ ([0-9]+)$ ]]; then
+              NUM=$((10#${BASH_REMATCH[1]}))
+              if (( NUM < 1 )); then
+                STAGE=1
+              elif (( NUM > 98 )); then
+                STAGE=98
+              else
+                STAGE="${NUM}"
+              fi
+            else
+              STAGE=0
+            fi
+          fi
+
+          if [[ "${{ inputs.prerelease }}" == "true" ]]; then
+            IS_PRERELEASE="true"
+          fi
+
+          VERSION_CODE=$(( MAJOR * 1000000 + MINOR * 10000 + PATCH * 100 + STAGE ))
+
+          if [[ "${GITHUB_EVENT_NAME}" == "workflow_dispatch" && "${DRY_RUN}" != "true" ]]; then
+            if git rev-parse -q --verify "refs/tags/${TAG}" >/dev/null; then
+              echo "::error::Tag ${TAG} already exists."
+              exit 1
+            fi
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git tag -a "${TAG}" -m "Release ${TAG}"
+            git push origin "refs/tags/${TAG}"
+            TARGET_REF="refs/tags/${TAG}"
+          elif [[ "${GITHUB_EVENT_NAME}" == "push" ]]; then
+            TARGET_REF="refs/tags/${TAG}"
+          else
+            TARGET_REF="${GITHUB_SHA}"
+          fi
+
+          echo "Resolved release: tag=${TAG}, versionName=${VERSION_NAME}, versionCode=${VERSION_CODE}, prerelease=${IS_PRERELEASE}, dry_run=${DRY_RUN}"
+          {
+            echo "tag=${TAG}"
+            echo "version_name=${VERSION_NAME}"
+            echo "version_code=${VERSION_CODE}"
+            echo "is_prerelease=${IS_PRERELEASE}"
+            echo "dry_run=${DRY_RUN}"
+            echo "ref=${TARGET_REF}"
+          } >> "${GITHUB_OUTPUT}"
+
+  verify:
+    name: Test & Lint
+    needs: prepare
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout target ref
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare.outputs.ref }}
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Run unit tests and Android lint
+        run: ./gradlew test :app-phone:lintRelease :app-tv:lintRelease --no-daemon
+
+  build-and-release:
+    name: Build Signed APKs & Publish Release
+    needs: [prepare, verify]
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout target ref
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare.outputs.ref }}
+          fetch-depth: 0
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Validate signing secrets
+        shell: bash
+        env:
+          KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          KEYSTORE_PASS: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          KEY_PASS: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          for var in KEYSTORE_B64 KEYSTORE_PASS KEY_ALIAS KEY_PASS; do
+            if [[ -z "${!var}" ]]; then
+              echo "::error::Missing required GitHub Secret for signing (${var}). See repository Secrets settings."
+              exit 1
+            fi
+          done
+
+      - name: Decode release keystore
+        shell: bash
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+        run: |
+          set -euo pipefail
+          echo "${ANDROID_KEYSTORE_BASE64}" | base64 --decode > "${RUNNER_TEMP}/release.jks"
+
+      - name: Build signed release APKs (Server & Client)
+        env:
+          ANDROID_KEYSTORE_PATH: ${{ runner.temp }}/release.jks
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          ./gradlew :app-phone:assembleRelease :app-tv:assembleRelease \
+            -PversionName="${{ needs.prepare.outputs.version_name }}" \
+            -PversionCode="${{ needs.prepare.outputs.version_code }}" \
+            --no-daemon
+
+      - name: Remove decoded keystore from runner
+        if: always()
+        shell: bash
+        run: rm -f "${RUNNER_TEMP}/release.jks"
+
+      - name: Verify APK signatures and stage release assets
+        shell: bash
+        env:
+          VERSION_NAME: ${{ needs.prepare.outputs.version_name }}
+          VERSION_CODE: ${{ needs.prepare.outputs.version_code }}
+        run: |
+          set -euo pipefail
+
+          APKSIGNER="$(find "${ANDROID_HOME}/build-tools" -name apksigner -type f | sort -V | tail -n1)"
+          if [[ -z "${APKSIGNER}" ]]; then
+            echo "::error::apksigner not found under ${ANDROID_HOME}/build-tools"
+            exit 1
+          fi
+
+          SERVER_SRC="app-phone/build/outputs/apk/release/app-phone-release.apk"
+          CLIENT_SRC="app-tv/build/outputs/apk/release/app-tv-release.apk"
+
+          "${APKSIGNER}" verify --print-certs "${SERVER_SRC}"
+          "${APKSIGNER}" verify --print-certs "${CLIENT_SRC}"
+
+          mkdir -p release-assets
+          SERVER_ASSET="localcast-server-v${VERSION_NAME}-b${VERSION_CODE}.apk"
+          CLIENT_ASSET="localcast-client-v${VERSION_NAME}-b${VERSION_CODE}.apk"
+
+          cp "${SERVER_SRC}" "release-assets/${SERVER_ASSET}"
+          cp "${CLIENT_SRC}" "release-assets/${CLIENT_ASSET}"
+
+          (
+            cd release-assets
+            sha256sum "${SERVER_ASSET}" "${CLIENT_ASSET}" > SHA256SUMS.txt
+          )
+          cat release-assets/SHA256SUMS.txt
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: localcast-release-${{ needs.prepare.outputs.version_name }}
+          path: release-assets/*
+          retention-days: 30
+
+      - name: Publish GitHub Release
+        if: needs.prepare.outputs.dry_run != 'true'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ needs.prepare.outputs.tag }}
+          name: LocalCast ${{ needs.prepare.outputs.tag }}
+          prerelease: ${{ needs.prepare.outputs.is_prerelease }}
+          generate_release_notes: true
+          body: |
+            ### Release Artifacts
+            - **Server (Phone)** (`pro.tapan.mytvServer`): `localcast-server-v${{ needs.prepare.outputs.version_name }}-b${{ needs.prepare.outputs.version_code }}.apk`
+            - **Client (Android TV)** (`pro.tapan.mytvClient`): `localcast-client-v${{ needs.prepare.outputs.version_name }}-b${{ needs.prepare.outputs.version_code }}.apk`
+            - **Version**: `${{ needs.prepare.outputs.version_name }}` (build `${{ needs.prepare.outputs.version_code }}`)
+
+            Verify checksums with:
+            ```sh
+            sha256sum -c SHA256SUMS.txt
+            ```
+          files: |
+            release-assets/*.apk
+            release-assets/SHA256SUMS.txt

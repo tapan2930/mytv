@@ -10,27 +10,17 @@ android {
     compileSdk = 35
 
     defaultConfig {
-        applicationId = "com.localcast.tv"
+        applicationId = "pro.tapan.mytvClient"
         minSdk = 26
         targetSdk = 35
-        versionCode = 3
-        versionName = "1.0.2"
+        // versionCode & versionName are configured centrally in root build.gradle.kts
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
 
-    signingConfigs {
-        create("release") {
-            storeFile = rootProject.file("keystore/release.jks")
-            storePassword = "mytvrelease"
-            keyAlias = "mytv"
-            keyPassword = "mytvrelease"
-        }
-    }
-
     buildTypes {
         release {
-            signingConfig = signingConfigs.getByName("release")
+            // signingConfig is configured centrally in root build.gradle.kts
             isMinifyEnabled = false
             proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
         }
