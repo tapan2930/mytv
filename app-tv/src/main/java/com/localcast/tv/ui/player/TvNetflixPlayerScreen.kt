@@ -10,8 +10,8 @@ import androidx.compose.animation.scaleOut
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.background
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.focusable
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.runtime.Composable
@@ -19,7 +19,6 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -29,25 +28,49 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.key.KeyEventType
 import androidx.compose.ui.input.key.onKeyEvent
 import androidx.compose.ui.input.key.type
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.media3.common.util.UnstableApi
+import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.PlayerView
+import com.localcast.core.model.MediaItem
 import com.localcast.tv.playback.AudioTrackInfo
+import com.localcast.tv.playback.MediaFormatInfo
+import com.localcast.tv.playback.SubtitleTrackInfo
 import com.localcast.tv.ui.TvMainViewModel
-import kotlinx.coroutines.launch
 
+@UnstableApi
+private enum class VideoResizeOption(val label: String, val mode: Int) {
+    FIT("Fit", AspectRatioFrameLayout.RESIZE_MODE_FIT),
+    ZOOM("Zoom", AspectRatioFrameLayout.RESIZE_MODE_ZOOM),
+    FILL("Fill", AspectRatioFrameLayout.RESIZE_MODE_FILL)
+}
+
+@androidx.annotation.OptIn(UnstableApi::class)
 @Composable
 fun TvNetflixPlayerScreen(
-    media: com.localcast.core.model.MediaItem,
+    media: MediaItem,
     playbackState: com.localcast.core.model.PlaybackState,
     audioTracks: List<AudioTrackInfo>,
+    subtitleTracks: List<SubtitleTrackInfo> = emptyList(),
+    mediaFormatInfo: MediaFormatInfo = MediaFormatInfo(),
+    playlist: List<MediaItem> = emptyList(),
+    currentPlaylistIndex: Int = -1,
     viewModel: TvMainViewModel,
     onPlayerViewCreated: (PlayerView?) -> Unit
 ) {
     // ─── Overlay State ───
     var isControllerVisible by remember { mutableStateOf(true) }
     var isSidePanelOpen by remember { mutableStateOf(false) }
+    var isSubtitleDrawerOpen by remember { mutableStateOf(false) }
     var isSpeedSelectorOpen by remember { mutableStateOf(false) }
+    var isQueueDrawerOpen by remember { mutableStateOf(false) }
     var userInteractedTime by remember { mutableStateOf(System.currentTimeMillis()) }
+
+    // ─── Aspect Ratio & Up Next Dismissal ───
+    var resizeModeIndex by remember { mutableStateOf(0) }
+    val currentResizeOption = VideoResizeOption.entries[resizeModeIndex % VideoResizeOption.entries.size]
+    var dismissedUpNextMediaId by remember { mutableStateOf<String?>(null) }
 
     // ─── Scrubbing State ───
     var isScrubbing by remember { mutableStateOf(false) }
@@ -57,7 +80,7 @@ fun TvNetflixPlayerScreen(
     var consecutiveScrubCount by remember { mutableStateOf(0) }
     var lastScrubPressTime by remember { mutableStateOf(0L) }
 
-    // ─── Quick Seek Feedback ───
+    // ─── Quick Seek & HUD Feedback ───
     var quickSeekFeedback by remember { mutableStateOf<String?>(null) }
     var quickSeekTriggerTime by remember { mutableStateOf(0L) }
 
@@ -74,8 +97,21 @@ fun TvNetflixPlayerScreen(
     val playFocusRequester = remember { FocusRequester() }
     val scrubberFocusRequester = remember { FocusRequester() }
     val audioBtnFocusRequester = remember { FocusRequester() }
+    val subtitleBtnFocusRequester = remember { FocusRequester() }
     val speedBtnFocusRequester = remember { FocusRequester() }
+    val queueBtnFocusRequester = remember { FocusRequester() }
+    val aspectBtnFocusRequester = remember { FocusRequester() }
+    val upNextPlayFocusRequester = remember { FocusRequester() }
     val rootFocusRequester = remember { FocusRequester() }
+    var lastDrawerTriggerRequester by remember { mutableStateOf<FocusRequester?>(null) }
+
+    // Reset per-media transient state when the playing item changes (e.g. queue auto-advance)
+    LaunchedEffect(media.id) {
+        isScrubbing = false
+        consecutiveScrubCount = 0
+        dismissedUpNextMediaId = null
+        quickSeekFeedback = null
+    }
 
     // ─── Derived Values ───
     val pos = playbackState.positionMs
@@ -86,25 +122,31 @@ fun TvNetflixPlayerScreen(
         (exo.bufferedPosition.toFloat() / dur.toFloat()).coerceIn(0f, 1f)
     } else 0f
 
-    // ─── Scrubbing Logic ───
-    fun getScrubStep(): Long {
+    val hasPlaylist = playlist.size > 1
+    val hasPrevious = hasPlaylist && currentPlaylistIndex > 0
+    val hasNext = hasPlaylist && currentPlaylistIndex in 0 until playlist.lastIndex
+    val nextMedia = if (hasNext) playlist[currentPlaylistIndex + 1] else null
+
+    // ─── Scrubbing Logic (Tap + Smooth Hold-to-Seek Acceleration) ───
+    fun getScrubStep(repeatCount: Int): Long {
         val now = System.currentTimeMillis()
         val diff = now - lastScrubPressTime
-        if (diff < 450L) {
+        if (diff < 450L || repeatCount > 0) {
             consecutiveScrubCount++
         } else {
             consecutiveScrubCount = 1
         }
         lastScrubPressTime = now
         return when {
-            consecutiveScrubCount >= 10 -> 60_000L
-            consecutiveScrubCount >= 4 -> 30_000L
+            repeatCount >= 18 || consecutiveScrubCount >= 14 -> 90_000L
+            repeatCount >= 8 || consecutiveScrubCount >= 7 -> 45_000L
+            repeatCount >= 3 || consecutiveScrubCount >= 3 -> 20_000L
             else -> 10_000L
         }
     }
 
-    fun onScrub(deltaSign: Int) {
-        val step = getScrubStep()
+    fun onScrub(deltaSign: Int, repeatCount: Int = 0) {
+        val step = getScrubStep(repeatCount)
         val currentDur = if (playbackState.durationMs > 0) playbackState.durationMs
             else if (media.durationMs > 0) media.durationMs
             else viewModel.playerManager.exoPlayer.duration.takeIf { it > 0 } ?: 0L
@@ -121,6 +163,10 @@ fun TvNetflixPlayerScreen(
             scrubPositionMs = (scrubPositionMs + (deltaSign * step)).coerceIn(0L, maxDur)
         }
         userInteractedTime = System.currentTimeMillis()
+    }
+
+    fun resetScrubAcceleration() {
+        consecutiveScrubCount = 0
     }
 
     fun commitScrub() {
@@ -153,76 +199,133 @@ fun TvNetflixPlayerScreen(
         userInteractedTime = System.currentTimeMillis()
     }
 
-    // ─── Quick Seek Dismiss ───
+    fun showHudFeedback(label: String) {
+        quickSeekFeedback = label
+        quickSeekTriggerTime = System.currentTimeMillis()
+        userInteractedTime = System.currentTimeMillis()
+    }
+
+    // ─── Quick Seek / HUD Dismiss ───
     LaunchedEffect(quickSeekTriggerTime) {
         if (quickSeekTriggerTime > 0L) {
-            kotlinx.coroutines.delay(800)
+            kotlinx.coroutines.delay(950)
             quickSeekFeedback = null
         }
     }
 
+    val isAnyDrawerOpen = isSidePanelOpen || isSubtitleDrawerOpen || isSpeedSelectorOpen || isQueueDrawerOpen
+    val remainingMs = (dur - pos).coerceAtLeast(0L)
+    val isUpNextVisible = nextMedia != null &&
+        dur > 30_000L &&
+        remainingMs in 1..15_000L &&
+        !playbackState.isEnded &&
+        dismissedUpNextMediaId != media.id &&
+        !isControllerVisible &&
+        !isAnyDrawerOpen &&
+        !isScrubbing
+
     // ─── Auto-Hide (5s) ───
-    LaunchedEffect(isControllerVisible, isPlaying, userInteractedTime, isSidePanelOpen, isScrubbing, isSpeedSelectorOpen) {
-        if (isControllerVisible && isPlaying && !isSidePanelOpen && !isScrubbing && !isSpeedSelectorOpen) {
+    LaunchedEffect(isControllerVisible, isPlaying, userInteractedTime, isAnyDrawerOpen, isScrubbing) {
+        if (isControllerVisible && isPlaying && !isAnyDrawerOpen && !isScrubbing) {
             kotlinx.coroutines.delay(5000L)
             isControllerVisible = false
         }
     }
 
-    val coroutineScope = rememberCoroutineScope()
-    val isBackgroundControlsFocusable = isControllerVisible && !isSidePanelOpen && !isSpeedSelectorOpen
+    val isBackgroundControlsFocusable = isControllerVisible && !isAnyDrawerOpen
+    var wasAnyDrawerOpen by remember { mutableStateOf(false) }
 
-    // Focus restoration & dismissal handler for audio drawer
+    // Focus restoration & dismissal handlers for drawers
     val dismissAudioDrawer: () -> Unit = {
         isSidePanelOpen = false
         isControllerVisible = true
         userInteractedTime = System.currentTimeMillis()
-        coroutineScope.launch {
-            kotlinx.coroutines.delay(80)
-            try { playFocusRequester.requestFocus() } catch (_: Exception) {}
-        }
     }
 
-    // Focus restoration & dismissal handler for playback speed drawer
+    val dismissSubtitleDrawer: () -> Unit = {
+        isSubtitleDrawerOpen = false
+        isControllerVisible = true
+        userInteractedTime = System.currentTimeMillis()
+    }
+
     val dismissSpeedDrawer: () -> Unit = {
         isSpeedSelectorOpen = false
         isControllerVisible = true
         userInteractedTime = System.currentTimeMillis()
-        coroutineScope.launch {
-            kotlinx.coroutines.delay(80)
-            try { playFocusRequester.requestFocus() } catch (_: Exception) {}
-        }
+    }
+
+    val dismissQueueDrawer: () -> Unit = {
+        isQueueDrawerOpen = false
+        isControllerVisible = true
+        userInteractedTime = System.currentTimeMillis()
     }
 
     // ─── Focus Restoration ───
-    LaunchedEffect(isControllerVisible) {
-        if (isControllerVisible) {
+    LaunchedEffect(isAnyDrawerOpen, isControllerVisible) {
+        if (wasAnyDrawerOpen && !isAnyDrawerOpen && isControllerVisible) {
+            kotlinx.coroutines.delay(50)
+            val target = lastDrawerTriggerRequester ?: playFocusRequester
+            try { target.requestFocus() } catch (_: Exception) {
+                try { playFocusRequester.requestFocus() } catch (_: Exception) {}
+            }
+            lastDrawerTriggerRequester = null
+        }
+        wasAnyDrawerOpen = isAnyDrawerOpen
+    }
+
+    LaunchedEffect(isControllerVisible, isUpNextVisible, isAnyDrawerOpen) {
+        if (isControllerVisible && !isAnyDrawerOpen) {
             kotlinx.coroutines.delay(60)
             try { playFocusRequester.requestFocus() } catch (_: Exception) {}
-        } else {
+        } else if (!isControllerVisible && !isUpNextVisible && !isAnyDrawerOpen) {
             try { rootFocusRequester.requestFocus() } catch (_: Exception) {}
         }
     }
 
+    // Keep center focus safe if playlist shrinks to <= 1 while controls are visible
+    var hadPlaylist by remember { mutableStateOf(hasPlaylist) }
+    LaunchedEffect(hasPlaylist) {
+        if (hadPlaylist && !hasPlaylist && isControllerVisible && !isAnyDrawerOpen) {
+            kotlinx.coroutines.delay(40)
+            try { playFocusRequester.requestFocus() } catch (_: Exception) {}
+        }
+        hadPlaylist = hasPlaylist
+    }
+
     // ─── BackHandler Priority Chain ───
-    // 1. Close speed drawer (Shift focus directly to on-screen play button)
-    BackHandler(enabled = isSpeedSelectorOpen) {
+    // 1. Close queue drawer
+    BackHandler(enabled = isQueueDrawerOpen) {
+        dismissQueueDrawer()
+    }
+
+    // 2. Close speed drawer
+    BackHandler(enabled = !isQueueDrawerOpen && isSpeedSelectorOpen) {
         dismissSpeedDrawer()
     }
 
-    // 2. Close audio drawer (Shift focus directly to on-screen play button)
-    BackHandler(enabled = !isSpeedSelectorOpen && isSidePanelOpen) {
+    // 3. Close subtitle drawer
+    BackHandler(enabled = !isQueueDrawerOpen && !isSpeedSelectorOpen && isSubtitleDrawerOpen) {
+        dismissSubtitleDrawer()
+    }
+
+    // 4. Close audio drawer
+    BackHandler(enabled = !isQueueDrawerOpen && !isSpeedSelectorOpen && !isSubtitleDrawerOpen && isSidePanelOpen) {
         dismissAudioDrawer()
     }
 
-    // 3. Cancel scrubbing
-    BackHandler(enabled = !isSpeedSelectorOpen && !isSidePanelOpen && isScrubbing) {
+    // 5. Cancel scrubbing
+    BackHandler(enabled = !isAnyDrawerOpen && isScrubbing) {
         cancelScrub()
         try { playFocusRequester.requestFocus() } catch (_: Exception) {}
     }
 
-    // 4. Hide controls
-    BackHandler(enabled = !isSpeedSelectorOpen && !isSidePanelOpen && !isScrubbing && isControllerVisible) {
+    // 6. Dismiss Up Next card
+    BackHandler(enabled = !isAnyDrawerOpen && !isScrubbing && !isControllerVisible && isUpNextVisible) {
+        dismissedUpNextMediaId = media.id
+    }
+
+    // 7. Hide controls
+    BackHandler(enabled = !isAnyDrawerOpen && !isScrubbing && isControllerVisible) {
         isControllerVisible = false
     }
 
@@ -233,30 +336,53 @@ fun TvNetflixPlayerScreen(
         modifier = Modifier
             .fillMaxSize()
             .focusRequester(rootFocusRequester)
-            .focusable(!isControllerVisible)
+            .focusable(!isControllerVisible && !isUpNextVisible && !isAnyDrawerOpen)
             .onKeyEvent { keyEvent ->
-                if (!isControllerVisible && keyEvent.type == KeyEventType.KeyDown) {
+                if (!isControllerVisible && !isUpNextVisible && !isAnyDrawerOpen && keyEvent.type == KeyEventType.KeyDown) {
                     when (keyEvent.nativeKeyEvent.keyCode) {
                         android.view.KeyEvent.KEYCODE_DPAD_CENTER,
                         android.view.KeyEvent.KEYCODE_ENTER,
                         android.view.KeyEvent.KEYCODE_NUMPAD_ENTER,
                         android.view.KeyEvent.KEYCODE_BUTTON_A,
-                        android.view.KeyEvent.KEYCODE_BUTTON_SELECT,
+                        android.view.KeyEvent.KEYCODE_BUTTON_SELECT -> {
+                            if (keyEvent.nativeKeyEvent.repeatCount == 0) {
+                                if (isPlaying || viewModel.playerManager.exoPlayer.isPlaying) {
+                                    viewModel.playerManager.pause()
+                                }
+                                isControllerVisible = true
+                                userInteractedTime = System.currentTimeMillis()
+                            }
+                            true
+                        }
                         android.view.KeyEvent.KEYCODE_DPAD_UP,
-                        android.view.KeyEvent.KEYCODE_DPAD_DOWN,
+                        android.view.KeyEvent.KEYCODE_DPAD_DOWN -> {
+                            if (keyEvent.nativeKeyEvent.repeatCount == 0) {
+                                isControllerVisible = true
+                                userInteractedTime = System.currentTimeMillis()
+                            }
+                            true
+                        }
                         android.view.KeyEvent.KEYCODE_DPAD_LEFT,
-                        android.view.KeyEvent.KEYCODE_DPAD_RIGHT -> {
-                            isControllerVisible = true
-                            userInteractedTime = System.currentTimeMillis()
+                        android.view.KeyEvent.KEYCODE_SYSTEM_NAVIGATION_LEFT -> {
+                            triggerQuickSeek(-10000L, "-10s")
+                            true
+                        }
+                        android.view.KeyEvent.KEYCODE_DPAD_RIGHT,
+                        android.view.KeyEvent.KEYCODE_SYSTEM_NAVIGATION_RIGHT -> {
+                            triggerQuickSeek(10000L, "+10s")
                             true
                         }
                         else -> false
                     }
                 } else false
             }
-            .clickable(enabled = isControllerVisible && !isSidePanelOpen && !isSpeedSelectorOpen) {
-                isControllerVisible = !isControllerVisible
-                userInteractedTime = System.currentTimeMillis()
+            .pointerInput(isControllerVisible, isAnyDrawerOpen) {
+                detectTapGestures {
+                    if (isControllerVisible && !isAnyDrawerOpen) {
+                        isControllerVisible = false
+                        userInteractedTime = System.currentTimeMillis()
+                    }
+                }
             }
     ) {
         // ── Layer 1: Video Surface ──
@@ -265,6 +391,7 @@ fun TvNetflixPlayerScreen(
                 PlayerView(context).apply {
                     player = viewModel.playerManager.exoPlayer
                     useController = false
+                    resizeMode = currentResizeOption.mode
                     setShowBuffering(PlayerView.SHOW_BUFFERING_WHEN_PLAYING)
                     isFocusable = false
                     onPlayerViewCreated(this)
@@ -273,6 +400,9 @@ fun TvNetflixPlayerScreen(
             update = { view ->
                 if (view.player != viewModel.playerManager.exoPlayer) {
                     view.player = viewModel.playerManager.exoPlayer
+                }
+                if (view.resizeMode != currentResizeOption.mode) {
+                    view.resizeMode = currentResizeOption.mode
                 }
                 onPlayerViewCreated(view)
             },
@@ -285,7 +415,7 @@ fun TvNetflixPlayerScreen(
             modifier = Modifier.align(Alignment.Center)
         )
 
-        // ── Layer 3: Quick Seek Feedback ──
+        // ── Layer 3: Quick Seek / HUD Feedback ──
         QuickSeekFeedback(
             feedback = quickSeekFeedback,
             modifier = Modifier.align(Alignment.Center)
@@ -302,7 +432,13 @@ fun TvNetflixPlayerScreen(
                 title = media.title,
                 mimeType = media.mimeType,
                 width = media.width,
-                height = media.height
+                height = media.height,
+                mediaFormatInfo = mediaFormatInfo,
+                positionMs = pos,
+                durationMs = dur,
+                playbackSpeed = playbackSpeed,
+                playlistSize = playlist.size,
+                currentPlaylistIndex = currentPlaylistIndex
             )
         }
 
@@ -317,6 +453,17 @@ fun TvNetflixPlayerScreen(
                 isPlaying = isPlaying,
                 playFocusRequester = playFocusRequester,
                 isFocusable = isBackgroundControlsFocusable,
+                hasPlaylist = hasPlaylist,
+                hasPrevious = hasPrevious,
+                hasNext = hasNext,
+                onPrevious = {
+                    viewModel.playPreviousInQueue()
+                    userInteractedTime = System.currentTimeMillis()
+                },
+                onNext = {
+                    viewModel.playNextInQueue()
+                    userInteractedTime = System.currentTimeMillis()
+                },
                 onTogglePlayPause = {
                     viewModel.playerManager.togglePlayPause()
                     userInteractedTime = System.currentTimeMillis()
@@ -325,8 +472,10 @@ fun TvNetflixPlayerScreen(
                 onForward = { triggerQuickSeek(10000L, "+10s") },
                 onDpadUp = {},
                 onDpadDown = {
+                    userInteractedTime = System.currentTimeMillis()
                     try { scrubberFocusRequester.requestFocus() } catch (_: Exception) {}
-                }
+                },
+                onInteraction = { userInteractedTime = System.currentTimeMillis() }
             )
         }
 
@@ -339,6 +488,13 @@ fun TvNetflixPlayerScreen(
         ) {
             val activeTrack = audioTracks.firstOrNull { it.isSelected } ?: audioTracks.firstOrNull()
             val audioBadgeLabel = activeTrack?.language?.let { " ($it)" } ?: ""
+
+            val activeSubtitleTrack = subtitleTracks.firstOrNull { it.isSelected }
+            val subtitleBadgeLabel = when {
+                activeSubtitleTrack == null -> ""
+                !activeSubtitleTrack.language.isNullOrBlank() -> " (${activeSubtitleTrack.language})"
+                else -> " (On)"
+            }
 
             val previewThumbnailUrl = remember(media.id, scrubPositionMs, isScrubbing) {
                 if (isScrubbing) {
@@ -356,25 +512,49 @@ fun TvNetflixPlayerScreen(
                 previewThumbnailUrl = previewThumbnailUrl,
                 playbackSpeed = playbackSpeed,
                 activeAudioLabel = audioBadgeLabel,
+                activeSubtitleLabel = subtitleBadgeLabel,
+                queueCount = playlist.size,
+                aspectModeLabel = "Aspect: ${currentResizeOption.label}",
                 playFocusRequester = playFocusRequester,
                 scrubberFocusRequester = scrubberFocusRequester,
                 audioBtnFocusRequester = audioBtnFocusRequester,
+                subtitleBtnFocusRequester = subtitleBtnFocusRequester,
                 speedBtnFocusRequester = speedBtnFocusRequester,
+                queueBtnFocusRequester = queueBtnFocusRequester,
+                aspectBtnFocusRequester = aspectBtnFocusRequester,
                 isFocusable = isBackgroundControlsFocusable,
-                onScrubLeft = { onScrub(-1) },
-                onScrubRight = { onScrub(+1) },
+                onScrubLeft = { repeatCount -> onScrub(-1, repeatCount) },
+                onScrubRight = { repeatCount -> onScrub(+1, repeatCount) },
+                onScrubKeyReleased = { resetScrubAcceleration() },
                 onScrubCommit = { commitScrub() },
                 onScrubCancel = {
                     cancelScrub()
                     try { playFocusRequester.requestFocus() } catch (_: Exception) {}
                 },
                 onOpenAudio = {
+                    lastDrawerTriggerRequester = audioBtnFocusRequester
                     isSidePanelOpen = true
                     userInteractedTime = System.currentTimeMillis()
                 },
+                onOpenSubtitles = {
+                    lastDrawerTriggerRequester = subtitleBtnFocusRequester
+                    isSubtitleDrawerOpen = true
+                    userInteractedTime = System.currentTimeMillis()
+                },
                 onOpenSpeed = {
+                    lastDrawerTriggerRequester = speedBtnFocusRequester
                     isSpeedSelectorOpen = true
                     userInteractedTime = System.currentTimeMillis()
+                },
+                onOpenQueue = {
+                    lastDrawerTriggerRequester = queueBtnFocusRequester
+                    isQueueDrawerOpen = true
+                    userInteractedTime = System.currentTimeMillis()
+                },
+                onCycleAspect = {
+                    resizeModeIndex = (resizeModeIndex + 1) % VideoResizeOption.entries.size
+                    val nextOpt = VideoResizeOption.entries[resizeModeIndex]
+                    showHudFeedback("Aspect: ${nextOpt.label}")
                 },
                 onExternalPlayer = {
                     viewModel.playInExternalPlayer()
@@ -384,6 +564,18 @@ fun TvNetflixPlayerScreen(
                 onInteraction = { userInteractedTime = System.currentTimeMillis() }
             )
         }
+
+        // ── Layer 6b: Netflix-Style Up Next Auto-Play Overlay ──
+        UpNextOverlay(
+            isVisible = isUpNextVisible,
+            nextMedia = nextMedia,
+            remainingSeconds = ((remainingMs + 999L) / 1000L).toInt(),
+            thumbnailUrl = nextMedia?.let { viewModel.getQueueThumbnailUrl(it.id) },
+            playNowFocusRequester = upNextPlayFocusRequester,
+            onPlayNow = { viewModel.playNextInQueue() },
+            onCancel = { dismissedUpNextMediaId = media.id },
+            modifier = Modifier.align(Alignment.BottomEnd)
+        )
 
         // ── Layer 7: Playback Speed Drawer (Right-Hand Slide-In) ──
         PlaybackSpeedDrawer(
@@ -407,6 +599,39 @@ fun TvNetflixPlayerScreen(
                 dismissAudioDrawer()
             },
             onDismiss = dismissAudioDrawer,
+            onInteraction = { userInteractedTime = System.currentTimeMillis() }
+        )
+
+        // ── Layer 9: Subtitle Drawer (Self-contained scrim + right-hand drawer) ──
+        SubtitleDrawer(
+            isOpen = isSubtitleDrawerOpen,
+            tracks = subtitleTracks,
+            onTrackSelected = { track ->
+                viewModel.selectSubtitleTrack(track)
+                dismissSubtitleDrawer()
+            },
+            onDisableSubtitles = {
+                viewModel.disableSubtitles()
+                dismissSubtitleDrawer()
+            },
+            onDismiss = dismissSubtitleDrawer,
+            onInteraction = { userInteractedTime = System.currentTimeMillis() }
+        )
+
+        // ── Layer 10: Queue Drawer (Right-Hand Slide-In) ──
+        QueueDrawer(
+            isOpen = isQueueDrawerOpen,
+            items = playlist,
+            currentIndex = currentPlaylistIndex,
+            thumbnailUrlProvider = { item -> viewModel.getQueueThumbnailUrl(item.id) },
+            onSelectIndex = { index ->
+                viewModel.playPlaylistIndex(index)
+                dismissQueueDrawer()
+            },
+            onRemoveIndex = { index ->
+                viewModel.removePlaylistIndex(index)
+            },
+            onDismiss = dismissQueueDrawer,
             onInteraction = { userInteractedTime = System.currentTimeMillis() }
         )
     }

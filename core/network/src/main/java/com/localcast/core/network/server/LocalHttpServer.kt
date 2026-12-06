@@ -5,6 +5,7 @@ import android.media.MediaMetadataRetriever
 import android.os.Build
 import android.util.Log
 import android.util.LruCache
+import com.localcast.core.model.MediaItem
 import com.localcast.core.model.PlaybackState
 import com.localcast.core.model.SocketMessage
 import io.ktor.http.ContentType
@@ -64,6 +65,7 @@ interface MediaProvider {
     fun getMediaFile(id: String): File?
     fun getMimeType(id: String): String?
     fun getApkFile(packageName: String): File? = null
+    suspend fun getMediaList(): List<MediaItem> = emptyList()
 }
 
 class LocalHttpServer(
@@ -71,7 +73,8 @@ class LocalHttpServer(
     private val expectedTokenProvider: () -> String?,
     private val mediaProvider: MediaProvider,
     private val apkStorageDir: File,
-    private val serverDeviceNameProvider: (() -> String)? = null
+    private val serverDeviceNameProvider: (() -> String)? = null,
+    private val serverDeviceIdProvider: (() -> String)? = null
 ) {
     private var server: EmbeddedServer<*, *>? = null
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -174,6 +177,34 @@ class LocalHttpServer(
                     "service" to "LocalCastPhoneServer",
                     "deviceName" to name
                 ))
+            }
+
+            // List scanned & filtered media library for paired TV pull browsing
+            get("/api/media/list") {
+                val authHeader = call.request.headers[HttpHeaders.Authorization]
+                val bearerToken = authHeader
+                    ?.takeIf { it.startsWith("Bearer ", ignoreCase = true) }
+                    ?.substring(7)
+                    ?.trim()
+                val headerToken = call.request.headers["X-Auth-Token"]?.trim()
+                val provided = bearerToken ?: headerToken
+                val expectedPass = expectedPasswordProvider()
+                val expectedTok = expectedTokenProvider()
+                val isAuthorized = !provided.isNullOrBlank() &&
+                    (provided == expectedPass || (expectedTok != null && provided == expectedTok))
+                if (!isAuthorized) {
+                    call.respond(HttpStatusCode.Unauthorized, "Unauthorized")
+                    return@get
+                }
+
+                val typeParam = call.request.queryParameters["type"]?.uppercase()
+                val items = mediaProvider.getMediaList()
+                val filtered = if (typeParam.isNullOrBlank() || typeParam == "ALL") {
+                    items
+                } else {
+                    items.filter { it.mediaType.name == typeParam }
+                }
+                call.respond(filtered)
             }
 
             // Download APK
@@ -360,6 +391,7 @@ class LocalHttpServer(
                     if (isValid) {
                         val sessionToken = expectedToken ?: expectedPass
                         val serverName = serverDeviceNameProvider?.invoke()
+                        val serverId = serverDeviceIdProvider?.invoke()
                         session.send(
                             Frame.Text(
                                 json.encodeToString<SocketMessage>(
@@ -367,7 +399,8 @@ class LocalHttpServer(
                                         success = true,
                                         message = "Authenticated",
                                         sessionToken = sessionToken,
-                                        serverDeviceName = serverName
+                                        serverDeviceName = serverName,
+                                        serverDeviceId = serverId
                                     )
                                 )
                             )

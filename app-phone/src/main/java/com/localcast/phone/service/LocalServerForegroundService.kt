@@ -22,6 +22,7 @@ import com.localcast.core.model.DeviceSpecs
 import com.localcast.core.model.MediaItem
 import com.localcast.core.model.PlaybackCommand
 import com.localcast.core.model.PlaybackState
+import com.localcast.core.model.PlaylistCommand
 import com.localcast.core.model.SocketMessage
 import com.localcast.core.network.NetworkUtils
 import com.localcast.core.network.discovery.NsdAdvertiser
@@ -232,9 +233,16 @@ class LocalServerForegroundService : Service() {
                         }
                         return null
                     }
+
+                    override suspend fun getMediaList(): List<MediaItem> {
+                        val cached = ServerStateHolder.getCachedMediaList()
+                        if (cached.isNotEmpty()) return cached
+                        return loadFilteredMediaLibrary()
+                    }
                 },
                 apkStorageDir = apkDir,
-                serverDeviceNameProvider = { deviceName }
+                serverDeviceNameProvider = { deviceName },
+                serverDeviceIdProvider = { deviceId }
             )
 
             ServerStateHolder.serverInstance = httpServer
@@ -258,9 +266,40 @@ class LocalServerForegroundService : Service() {
                     is SocketMessage.DeviceInfo -> {
                         ServerStateHolder.updateConnectedTv(msg.specs)
                         updateNotification("Connected to: ${msg.specs.deviceName}")
+                        ServerStateHolder.broadcastPlaylist()
                     }
                     is SocketMessage.StateUpdate -> {
                         ServerStateHolder.updatePlaybackState(msg.state)
+                    }
+                    is SocketMessage.PlaylistAction -> {
+                        when (msg.action) {
+                            PlaylistCommand.PLAY_INDEX -> ServerStateHolder.playPlaylistItem(msg.index)
+                            PlaylistCommand.REMOVE_INDEX -> ServerStateHolder.removeFromPlaylist(msg.index)
+                            PlaylistCommand.REQUEST_SYNC -> ServerStateHolder.broadcastPlaylist()
+                            PlaylistCommand.CAST_MEDIA_ID -> {
+                                val id = msg.mediaId ?: return@collect
+                                val item = ServerStateHolder.findMedia(id)
+                                    ?: loadFilteredMediaLibrary().firstOrNull { it.id == id }
+                                if (item != null) {
+                                    ServerStateHolder.castMedia(item)
+                                }
+                            }
+                            PlaylistCommand.ADD_MEDIA_ID -> {
+                                val id = msg.mediaId ?: return@collect
+                                val item = ServerStateHolder.findMedia(id)
+                                    ?: loadFilteredMediaLibrary().firstOrNull { it.id == id }
+                                if (item != null) {
+                                    ServerStateHolder.addToPlaylist(item)
+                                }
+                            }
+                        }
+                    }
+                    is SocketMessage.ControlCommand -> {
+                        when (msg.command) {
+                            PlaybackCommand.NEXT -> ServerStateHolder.playNext()
+                            PlaybackCommand.PREVIOUS -> ServerStateHolder.playPrevious()
+                            else -> {}
+                        }
                     }
                     is SocketMessage.InstallStatusUpdate -> {
                         ServerStateHolder.updateInstallStatus(msg)
@@ -269,6 +308,22 @@ class LocalServerForegroundService : Service() {
                 }
             }
         }
+    }
+
+    private suspend fun loadFilteredMediaLibrary(): List<MediaItem> {
+        val dirPath = settingsRepository.mediaScanDirPath.first()
+        val doVideos = settingsRepository.scanVideos.first()
+        val doAudios = settingsRepository.scanAudios.first()
+        val doPhotos = settingsRepository.scanPhotos.first()
+        val doDocs = settingsRepository.scanDocs.first()
+
+        val vids = if (doVideos) mediaRepository.getVideos(dirPath) else emptyList()
+        val auds = if (doAudios) mediaRepository.getAudios(dirPath) else emptyList()
+        val pics = if (doPhotos) mediaRepository.getPhotos(dirPath) else emptyList()
+        val docs = if (doDocs) mediaRepository.getDocuments(dirPath) else emptyList()
+        val combined = vids + auds + pics + docs
+        ServerStateHolder.updateMediaList(combined)
+        return combined
     }
 
     private fun stopForegroundServer() {

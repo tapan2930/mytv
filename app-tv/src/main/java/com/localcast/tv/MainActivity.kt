@@ -1,5 +1,6 @@
 package com.localcast.tv
 
+import android.annotation.SuppressLint
 import android.os.Bundle
 import android.os.SystemClock
 import android.view.KeyEvent
@@ -49,6 +50,9 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    // ComponentActivity.dispatchKeyEvent is @RestrictTo(LIBRARY_GROUP_PREFIX) in androidx.core,
+    // even though Activity.dispatchKeyEvent is public framework API.
+    @SuppressLint("RestrictedApi")
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
         // Dedicated Hardware Media Keys (Play/Pause, Fast-Forward, Rewind, Stop)
         // These keys should directly control playback without consuming UI focus navigation.
@@ -73,6 +77,14 @@ class MainActivity : ComponentActivity() {
                 }
                 KeyEvent.KEYCODE_MEDIA_REWIND -> {
                     viewModel.playerManager.seekBy(-10000)
+                    return true
+                }
+                KeyEvent.KEYCODE_MEDIA_NEXT -> {
+                    viewModel.playNextInQueue()
+                    return true
+                }
+                KeyEvent.KEYCODE_MEDIA_PREVIOUS -> {
+                    viewModel.playPreviousInQueue()
                     return true
                 }
                 KeyEvent.KEYCODE_MEDIA_STOP -> {

@@ -1,6 +1,8 @@
 package com.localcast.core.network.storage
 
+import android.annotation.SuppressLint
 import android.content.Context
+import android.provider.Settings
 import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.intPreferencesKey
@@ -32,10 +34,125 @@ data class PlayedMediaItem(
     val positionMs: Long,
     val durationMs: Long,
     val mimeType: String,
+    val serverId: String = "",
     val serverHost: String = "",
     val serverName: String = "",
-    val timestamp: Long = System.currentTimeMillis()
+    val timestamp: Long = System.currentTimeMillis(),
+    val isPinned: Boolean = false
 )
+
+object PlayedMediaHistoryHelper {
+    const val MAX_PER_SERVER = 30
+    const val COMPLETED_THRESHOLD = 0.92f
+
+    /**
+     * Returns true when [item] has a valid duration and playback reached at least [threshold].
+     */
+    fun isCompleted(item: PlayedMediaItem, threshold: Float = COMPLETED_THRESHOLD): Boolean {
+        if (item.durationMs <= 0L) return false
+        return (item.positionMs.toFloat() / item.durationMs.toFloat()) >= threshold
+    }
+
+    /**
+     * Inserts or updates [item] at the front of [history], deduplicating by `(id, serverId)`,
+     * preserving `isPinned`, and capping unpinned entries per `serverId` so pinned favorites
+     * and other servers' history are never evicted.
+     */
+    fun upsert(
+        history: List<PlayedMediaItem>,
+        item: PlayedMediaItem,
+        maxPerServer: Int = MAX_PER_SERVER
+    ): List<PlayedMediaItem> {
+        if (item.serverId.isBlank()) return history
+        val existingMatch = history.firstOrNull { it.id == item.id && it.serverId == item.serverId }
+        val mergedItem = if (existingMatch?.isPinned == true && !item.isPinned) {
+            item.copy(isPinned = true)
+        } else {
+            item
+        }
+        val remaining = history.filterNot { it.id == item.id && it.serverId == item.serverId }
+        val pinnedCountForServer = remaining.count { it.serverId == item.serverId && it.isPinned } +
+            if (mergedItem.isPinned) 1 else 0
+        val unpinnedBudget = (maxPerServer - pinnedCountForServer).coerceAtLeast(0)
+
+        val result = ArrayList<PlayedMediaItem>(remaining.size + 1)
+        result.add(mergedItem)
+        var unpinnedKept = if (mergedItem.isPinned) 0 else 1
+        for (existing in remaining) {
+            if (existing.serverId == item.serverId) {
+                if (existing.isPinned) {
+                    result.add(existing)
+                } else if (unpinnedKept < unpinnedBudget) {
+                    result.add(existing)
+                    unpinnedKept++
+                }
+            } else {
+                result.add(existing)
+            }
+        }
+        return result
+    }
+
+    /**
+     * Removes a single history entry matching `(id, serverId)`.
+     */
+    fun removeItem(
+        history: List<PlayedMediaItem>,
+        id: String,
+        serverId: String?
+    ): List<PlayedMediaItem> {
+        if (id.isBlank() || serverId.isNullOrBlank()) return history
+        return history.filterNot { it.id == id && it.serverId == serverId }
+    }
+
+    /**
+     * Toggles `isPinned` on the entry matching `(id, serverId)`.
+     */
+    fun togglePin(
+        history: List<PlayedMediaItem>,
+        id: String,
+        serverId: String?
+    ): List<PlayedMediaItem> {
+        if (id.isBlank() || serverId.isNullOrBlank()) return history
+        return history.map { entry ->
+            if (entry.id == id && entry.serverId == serverId) {
+                entry.copy(isPinned = !entry.isPinned)
+            } else {
+                entry
+            }
+        }
+    }
+
+    /**
+     * Removes completed unpinned entries for [serverId].
+     */
+    fun clearCompleted(
+        history: List<PlayedMediaItem>,
+        serverId: String?,
+        threshold: Float = COMPLETED_THRESHOLD
+    ): List<PlayedMediaItem> {
+        if (serverId.isNullOrBlank()) return history
+        return history.filterNot { entry ->
+            entry.serverId == serverId && !entry.isPinned && isCompleted(entry, threshold)
+        }
+    }
+
+    /**
+     * Returns only history entries owned by [serverId], or an empty list when no server is selected.
+     */
+    fun filterByServer(history: List<PlayedMediaItem>, serverId: String?): List<PlayedMediaItem> {
+        if (serverId.isNullOrBlank()) return emptyList()
+        return history.filter { it.serverId == serverId }
+    }
+
+    /**
+     * Removes only history entries owned by [serverId]; a blank [serverId] is a safe no-op.
+     */
+    fun clearByServer(history: List<PlayedMediaItem>, serverId: String?): List<PlayedMediaItem> {
+        if (serverId.isNullOrBlank()) return history
+        return history.filterNot { it.serverId == serverId }
+    }
+}
 
 private val Context.dataStore by preferencesDataStore(name = "local_cast_prefs")
 
@@ -48,7 +165,10 @@ class SettingsRepository(private val context: Context) {
         val KEY_SAVED_SERVER_HOST = stringPreferencesKey("saved_server_host")
         val KEY_SAVED_SERVER_PORT = intPreferencesKey("saved_server_port")
         val KEY_SAVED_SERVER_NAME = stringPreferencesKey("saved_server_name")
+        val KEY_SAVED_SERVER_ID = stringPreferencesKey("saved_server_id")
         val KEY_DEVICE_ID = stringPreferencesKey("device_id")
+
+        private const val INVALID_ANDROID_ID = "9774d56d682e549c"
         val KEY_DEVICE_NAME = stringPreferencesKey("device_name")
 
         val KEY_AUTO_FULLSCREEN = booleanPreferencesKey("auto_fullscreen")
@@ -102,6 +222,10 @@ class SettingsRepository(private val context: Context) {
         prefs[KEY_SAVED_SERVER_NAME]
     }
 
+    val savedServerId: Flow<String?> = context.dataStore.data.map { prefs ->
+        prefs[KEY_SAVED_SERVER_ID]
+    }
+
     suspend fun getServerPort(): Int = serverPort.first()
     suspend fun getServerPassword(): String = serverPassword.first()
     suspend fun getAuthToken(): String? = authToken.first()
@@ -130,19 +254,49 @@ class SettingsRepository(private val context: Context) {
         }
     }
 
-    suspend fun savePairedServer(host: String, port: Int, deviceName: String? = null) {
+    suspend fun savePairedServer(
+        host: String,
+        port: Int,
+        deviceName: String? = null,
+        serverId: String? = null
+    ) {
         context.dataStore.edit { prefs ->
             prefs[KEY_SAVED_SERVER_HOST] = host
             prefs[KEY_SAVED_SERVER_PORT] = port
-            if (deviceName != null) {
+            if (!deviceName.isNullOrBlank()) {
                 prefs[KEY_SAVED_SERVER_NAME] = deviceName
+            }
+            if (!serverId.isNullOrBlank()) {
+                prefs[KEY_SAVED_SERVER_ID] = serverId
             }
         }
     }
 
+    suspend fun clearPairedServer() {
+        context.dataStore.edit { prefs ->
+            prefs.remove(KEY_SAVED_SERVER_HOST)
+            prefs.remove(KEY_SAVED_SERVER_PORT)
+            prefs.remove(KEY_SAVED_SERVER_NAME)
+            prefs.remove(KEY_SAVED_SERVER_ID)
+        }
+    }
+
+    /**
+     * Returns the device's `ANDROID_ID` when valid, falling back to a DataStore-persisted UUID
+     * if `ANDROID_ID` is unavailable or matches the known emulator constant.
+     */
+    @SuppressLint("HardwareIds")
     suspend fun getOrCreateDeviceId(): String {
+        val androidId = try {
+            Settings.Secure.getString(context.contentResolver, Settings.Secure.ANDROID_ID)
+        } catch (_: Exception) {
+            null
+        }
+        if (!androidId.isNullOrBlank() && androidId != INVALID_ANDROID_ID) {
+            return androidId
+        }
         val current = context.dataStore.data.map { it[KEY_DEVICE_ID] }.first()
-        if (current != null) return current
+        if (!current.isNullOrBlank()) return current
         val newId = UUID.randomUUID().toString()
         context.dataStore.edit { it[KEY_DEVICE_ID] = newId }
         return newId
@@ -193,29 +347,10 @@ class SettingsRepository(private val context: Context) {
             prefs[KEY_LAST_PLAYED_DURATION] = item.durationMs
             prefs[KEY_LAST_PLAYED_MIME] = item.mimeType
 
-            // Save in history list
-            val jsonStr = prefs[KEY_PLAYED_MEDIA_HISTORY]
-            val currentList = if (jsonStr.isNullOrBlank()) {
-                mutableListOf()
-            } else {
-                try {
-                    jsonHelper.decodeFromString<List<PlayedMediaItem>>(jsonStr).toMutableList()
-                } catch (_: Exception) {
-                    mutableListOf()
-                }
-            }
-
-            // Remove any existing entry matching this media id and server
-            currentList.removeAll { existing ->
-                existing.id == item.id && (
-                    (item.serverHost.isNotBlank() && existing.serverHost == item.serverHost) ||
-                    (item.serverName.isNotBlank() && existing.serverName == item.serverName)
-                )
-            }
-            // Put the most recently played item at the front
-            currentList.add(0, item)
-            val trimmed = if (currentList.size > 30) currentList.take(30) else currentList
-            prefs[KEY_PLAYED_MEDIA_HISTORY] = jsonHelper.encodeToString(trimmed)
+            if (item.serverId.isBlank()) return@edit
+            val currentList = decodeHistoryList(prefs[KEY_PLAYED_MEDIA_HISTORY])
+            val updated = PlayedMediaHistoryHelper.upsert(currentList, item)
+            prefs[KEY_PLAYED_MEDIA_HISTORY] = jsonHelper.encodeToString(updated)
         }
     }
 
@@ -243,77 +378,79 @@ class SettingsRepository(private val context: Context) {
 
     private val jsonHelper = Json { ignoreUnknownKeys = true; isLenient = true }
 
-    val allPlayedMediaHistory: Flow<List<PlayedMediaItem>> = context.dataStore.data.map { prefs ->
-        val jsonStr = prefs[KEY_PLAYED_MEDIA_HISTORY]
-        if (jsonStr.isNullOrBlank()) {
+    private fun decodeHistoryList(jsonStr: String?): List<PlayedMediaItem> {
+        if (jsonStr.isNullOrBlank()) return emptyList()
+        return try {
+            jsonHelper.decodeFromString<List<PlayedMediaItem>>(jsonStr)
+        } catch (_: Exception) {
             emptyList()
-        } else {
-            try {
-                jsonHelper.decodeFromString<List<PlayedMediaItem>>(jsonStr)
-            } catch (_: Exception) {
-                emptyList()
-            }
         }
     }
 
-    fun getPlayedMediaHistory(serverHost: String?, serverName: String?): Flow<List<PlayedMediaItem>> {
+    val allPlayedMediaHistory: Flow<List<PlayedMediaItem>> = context.dataStore.data.map { prefs ->
+        decodeHistoryList(prefs[KEY_PLAYED_MEDIA_HISTORY])
+    }
+
+    fun getPlayedMediaHistory(serverId: String?): Flow<List<PlayedMediaItem>> {
         return allPlayedMediaHistory.map { list ->
-            if (serverHost.isNullOrBlank() && serverName.isNullOrBlank()) {
-                list
-            } else {
-                list.filter { item ->
-                    (!serverHost.isNullOrBlank() && item.serverHost.equals(serverHost, ignoreCase = true)) ||
-                    (!serverName.isNullOrBlank() && !item.serverName.isNullOrBlank() && item.serverName.equals(serverName, ignoreCase = true))
-                }
-            }
+            PlayedMediaHistoryHelper.filterByServer(list, serverId)
         }
     }
 
     suspend fun savePlayedMediaItem(item: PlayedMediaItem) {
+        if (item.serverId.isBlank()) return
         context.dataStore.edit { prefs ->
-            val jsonStr = prefs[KEY_PLAYED_MEDIA_HISTORY]
-            val currentList = if (jsonStr.isNullOrBlank()) {
-                mutableListOf()
-            } else {
-                try {
-                    jsonHelper.decodeFromString<List<PlayedMediaItem>>(jsonStr).toMutableList()
-                } catch (_: Exception) {
-                    mutableListOf()
-                }
-            }
-
-            // Remove any existing entry matching this media id and server
-            currentList.removeAll { existing ->
-                existing.id == item.id && (
-                    (item.serverHost.isNotBlank() && existing.serverHost == item.serverHost) ||
-                    (item.serverName.isNotBlank() && existing.serverName == item.serverName)
-                )
-            }
-            // Put the most recently played item at the front
-            currentList.add(0, item)
-            val trimmed = if (currentList.size > 30) currentList.take(30) else currentList
-            prefs[KEY_PLAYED_MEDIA_HISTORY] = jsonHelper.encodeToString(trimmed)
+            val currentList = decodeHistoryList(prefs[KEY_PLAYED_MEDIA_HISTORY])
+            val updated = PlayedMediaHistoryHelper.upsert(currentList, item)
+            prefs[KEY_PLAYED_MEDIA_HISTORY] = jsonHelper.encodeToString(updated)
         }
     }
 
-    suspend fun clearPlayedMediaHistory(serverHost: String? = null, serverName: String? = null) {
+    suspend fun clearPlayedMediaHistory(serverId: String?) {
+        if (serverId.isNullOrBlank()) return
         context.dataStore.edit { prefs ->
-            if (serverHost.isNullOrBlank() && serverName.isNullOrBlank()) {
+            val jsonStr = prefs[KEY_PLAYED_MEDIA_HISTORY] ?: return@edit
+            val currentList = decodeHistoryList(jsonStr)
+            val filtered = PlayedMediaHistoryHelper.clearByServer(currentList, serverId)
+            if (filtered.isEmpty()) {
                 prefs.remove(KEY_PLAYED_MEDIA_HISTORY)
             } else {
-                val jsonStr = prefs[KEY_PLAYED_MEDIA_HISTORY]
-                if (!jsonStr.isNullOrBlank()) {
-                    try {
-                        val currentList = jsonHelper.decodeFromString<List<PlayedMediaItem>>(jsonStr)
-                        val filtered = currentList.filterNot { item ->
-                            (!serverHost.isNullOrBlank() && item.serverHost.equals(serverHost, ignoreCase = true)) ||
-                            (!serverName.isNullOrBlank() && !item.serverName.isNullOrBlank() && item.serverName.equals(serverName, ignoreCase = true))
-                        }
-                        prefs[KEY_PLAYED_MEDIA_HISTORY] = jsonHelper.encodeToString(filtered)
-                    } catch (_: Exception) {
-                        prefs.remove(KEY_PLAYED_MEDIA_HISTORY)
-                    }
-                }
+                prefs[KEY_PLAYED_MEDIA_HISTORY] = jsonHelper.encodeToString(filtered)
+            }
+        }
+    }
+
+    suspend fun removePlayedMediaItem(id: String, serverId: String?) {
+        if (id.isBlank() || serverId.isNullOrBlank()) return
+        context.dataStore.edit { prefs ->
+            val currentList = decodeHistoryList(prefs[KEY_PLAYED_MEDIA_HISTORY])
+            val updated = PlayedMediaHistoryHelper.removeItem(currentList, id, serverId)
+            if (updated.isEmpty()) {
+                prefs.remove(KEY_PLAYED_MEDIA_HISTORY)
+            } else {
+                prefs[KEY_PLAYED_MEDIA_HISTORY] = jsonHelper.encodeToString(updated)
+            }
+        }
+    }
+
+    suspend fun togglePinMediaItem(id: String, serverId: String?) {
+        if (id.isBlank() || serverId.isNullOrBlank()) return
+        context.dataStore.edit { prefs ->
+            val currentList = decodeHistoryList(prefs[KEY_PLAYED_MEDIA_HISTORY])
+            val updated = PlayedMediaHistoryHelper.togglePin(currentList, id, serverId)
+            prefs[KEY_PLAYED_MEDIA_HISTORY] = jsonHelper.encodeToString(updated)
+        }
+    }
+
+    suspend fun clearCompletedMediaHistory(serverId: String?) {
+        if (serverId.isNullOrBlank()) return
+        context.dataStore.edit { prefs ->
+            val currentList = decodeHistoryList(prefs[KEY_PLAYED_MEDIA_HISTORY])
+            val updated = PlayedMediaHistoryHelper.clearCompleted(currentList, serverId)
+            if (updated.isEmpty()) {
+                prefs.remove(KEY_PLAYED_MEDIA_HISTORY)
+            } else {
+                prefs[KEY_PLAYED_MEDIA_HISTORY] = jsonHelper.encodeToString(updated)
             }
         }
     }

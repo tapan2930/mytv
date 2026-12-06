@@ -16,6 +16,7 @@ import com.localcast.core.model.MediaItem
 import com.localcast.core.model.MediaType
 import com.localcast.core.model.PlaybackCommand
 import com.localcast.core.model.PlaybackState
+import com.localcast.core.model.PlaylistCommand
 import com.localcast.core.model.SocketMessage
 import com.localcast.core.network.NetworkUtils
 import com.localcast.core.network.client.ConnectionState
@@ -98,6 +99,111 @@ class TvMainViewModel(application: Application) : AndroidViewModel(application) 
 
     val playbackState: StateFlow<PlaybackState> = playerManager.playbackState
     val audioTracks: StateFlow<List<com.localcast.tv.playback.AudioTrackInfo>> = playerManager.audioTracks
+    val subtitleTracks: StateFlow<List<com.localcast.tv.playback.SubtitleTrackInfo>> = playerManager.subtitleTracks
+    val mediaFormatInfo: StateFlow<com.localcast.tv.playback.MediaFormatInfo> = playerManager.mediaFormatInfo
+
+    private val _playlist = MutableStateFlow<List<MediaItem>>(emptyList())
+    val playlist: StateFlow<List<MediaItem>> = _playlist.asStateFlow()
+
+    private val _currentPlaylistIndex = MutableStateFlow(-1)
+    val currentPlaylistIndex: StateFlow<Int> = _currentPlaylistIndex.asStateFlow()
+
+    private val _phoneLibrary = MutableStateFlow<List<MediaItem>>(emptyList())
+    val phoneLibrary: StateFlow<List<MediaItem>> = _phoneLibrary.asStateFlow()
+
+    private val _isLoadingLibrary = MutableStateFlow(false)
+    val isLoadingLibrary: StateFlow<Boolean> = _isLoadingLibrary.asStateFlow()
+
+    private val _libraryError = MutableStateFlow<String?>(null)
+    val libraryError: StateFlow<String?> = _libraryError.asStateFlow()
+
+    fun fetchPhoneLibrary() {
+        val host = connectedHost
+        val port = connectedPort
+        if (host.isNullOrBlank()) {
+            _libraryError.value = "Connect to your phone to browse its media library."
+            return
+        }
+        if (_isLoadingLibrary.value) return
+
+        viewModelScope.launch {
+            _isLoadingLibrary.value = true
+            _libraryError.value = null
+            try {
+                val token = settingsRepository.getAuthToken() ?: settingsRepository.getServerPassword()
+                val items = withTimeout(6000L) {
+                    tvClient.fetchMediaLibrary(host, port, token)
+                }
+                _phoneLibrary.value = items.filter {
+                    it.mediaType == MediaType.VIDEO || it.mediaType == MediaType.AUDIO || it.mediaType == MediaType.IMAGE
+                }
+            } catch (e: Exception) {
+                Log.w(TAG, "Failed to fetch phone media library", e)
+                _libraryError.value = "Could not load phone library."
+            } finally {
+                _isLoadingLibrary.value = false
+            }
+        }
+    }
+
+    fun playPhoneLibraryItem(item: MediaItem) {
+        if (connectionState.value is ConnectionState.Connected) {
+            tvClient.send(SocketMessage.PlaylistAction(PlaylistCommand.CAST_MEDIA_ID, mediaId = item.id))
+        } else {
+            handlePlayMedia(item, "", 0L)
+        }
+    }
+
+    fun addPhoneLibraryItemToQueue(item: MediaItem) {
+        if (connectionState.value is ConnectionState.Connected) {
+            tvClient.send(SocketMessage.PlaylistAction(PlaylistCommand.ADD_MEDIA_ID, mediaId = item.id))
+        }
+    }
+
+    fun getQueueThumbnailUrl(mediaId: String): String = getThumbnailUrl(mediaId, 2000L)
+
+    fun playPlaylistIndex(index: Int) {
+        val list = _playlist.value
+        if (index !in list.indices) return
+        if (connectionState.value is ConnectionState.Connected) {
+            tvClient.send(SocketMessage.PlaylistAction(PlaylistCommand.PLAY_INDEX, index))
+        } else {
+            _currentPlaylistIndex.value = index
+            handlePlayMedia(list[index], "", 0L)
+        }
+    }
+
+    fun removePlaylistIndex(index: Int) {
+        val list = _playlist.value
+        if (index !in list.indices) return
+        if (connectionState.value is ConnectionState.Connected) {
+            tvClient.send(SocketMessage.PlaylistAction(PlaylistCommand.REMOVE_INDEX, index))
+        } else {
+            val updated = list.toMutableList().apply { removeAt(index) }
+            val oldIndex = _currentPlaylistIndex.value
+            _playlist.value = updated
+            _currentPlaylistIndex.value = when {
+                updated.isEmpty() -> -1
+                index < oldIndex -> (oldIndex - 1).coerceAtLeast(0)
+                oldIndex >= updated.size -> updated.lastIndex
+                else -> oldIndex
+            }
+        }
+    }
+
+    fun playNextInQueue() {
+        val nextIdx = _currentPlaylistIndex.value + 1
+        if (nextIdx in _playlist.value.indices) {
+            playPlaylistIndex(nextIdx)
+        }
+    }
+
+    fun playPreviousInQueue() {
+        val prevIdx = _currentPlaylistIndex.value - 1
+        if (prevIdx in _playlist.value.indices) {
+            playPlaylistIndex(prevIdx)
+        }
+    }
 
     fun cycleNextAudioTrack() {
         playerManager.cycleNextAudioTrack()
@@ -105,6 +211,14 @@ class TvMainViewModel(application: Application) : AndroidViewModel(application) 
 
     fun selectAudioTrack(track: com.localcast.tv.playback.AudioTrackInfo) {
         playerManager.selectAudioTrack(track)
+    }
+
+    fun selectSubtitleTrack(track: com.localcast.tv.playback.SubtitleTrackInfo) {
+        playerManager.selectSubtitleTrack(track)
+    }
+
+    fun disableSubtitles() {
+        playerManager.disableSubtitles()
     }
 
     fun getThumbnailUrl(mediaId: String, timeMs: Long): String {
@@ -149,27 +263,31 @@ class TvMainViewModel(application: Application) : AndroidViewModel(application) 
     private val _connectedDeviceName = MutableStateFlow<String?>(null)
     val connectedDeviceName: StateFlow<String?> = _connectedDeviceName.asStateFlow()
 
+    private val _connectedServerId = MutableStateFlow<String?>(null)
+    private val _connectedHost = MutableStateFlow<String?>(null)
+
     var connectedHost: String? = null
         private set
     var connectedPort: Int = 8844
         private set
 
+    val activeServerHost: StateFlow<String?> = combine(
+        _connectedHost,
+        settingsRepository.savedServerHost
+    ) { liveHost, savedHost ->
+        liveHost ?: savedHost
+    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), null)
+
     val playedMediaHistory: StateFlow<List<PlayedMediaItem>> = combine(
         settingsRepository.allPlayedMediaHistory,
-        _connectedDeviceName,
-        settingsRepository.savedServerHost,
-        settingsRepository.savedServerName
-    ) { allHistory, connDevName, savedHost, savedName ->
-        val currentHost = connectedHost ?: savedHost
-        val currentName = connDevName ?: savedName
-
-        if (currentHost.isNullOrBlank() && currentName.isNullOrBlank()) {
-            allHistory
+        _connectedServerId,
+        settingsRepository.savedServerId
+    ) { allHistory, connServerId, savedId ->
+        val targetServerId = connServerId ?: savedId
+        if (targetServerId.isNullOrBlank()) {
+            emptyList()
         } else {
-            allHistory.filter { item ->
-                (!currentHost.isNullOrBlank() && item.serverHost.equals(currentHost, ignoreCase = true)) ||
-                (!currentName.isNullOrBlank() && !item.serverName.isNullOrBlank() && item.serverName.equals(currentName, ignoreCase = true))
-            }
+            allHistory.filter { it.serverId == targetServerId }
         }
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
@@ -219,22 +337,7 @@ class TvMainViewModel(application: Application) : AndroidViewModel(application) 
                 lastHistorySaveTime = now
                 lastHistorySavePos = pos
                 lastHistorySaveMediaId = id
-                val host = connectedHost ?: ""
-                val name = _connectedDeviceName.value ?: ""
-                viewModelScope.launch {
-                    settingsRepository.savePlaybackProgress(
-                        PlayedMediaItem(
-                            id = id,
-                            title = title,
-                            streamUrl = url,
-                            positionMs = pos,
-                            durationMs = dur,
-                            mimeType = mime,
-                            serverHost = host,
-                            serverName = name
-                        )
-                    )
-                }
+                savePlaybackHistory(id, title, url, pos, dur, mime)
             }
         }
 
@@ -247,30 +350,72 @@ class TvMainViewModel(application: Application) : AndroidViewModel(application) 
     private var lastHistorySaveTime = 0L
     private var lastHistorySavePos = -1L
     private var lastHistorySaveMediaId: String? = null
+    private var activePlaybackServerId: String? = null
+    private var activePlaybackHost: String? = null
+    private var activePlaybackServerName: String? = null
+
+    private fun latchPlaybackServerContext(
+        serverId: String? = _connectedServerId.value,
+        host: String? = connectedHost,
+        serverName: String? = _connectedDeviceName.value
+    ) {
+        if (!serverId.isNullOrBlank()) activePlaybackServerId = serverId
+        if (!host.isNullOrBlank()) activePlaybackHost = host
+        if (!serverName.isNullOrBlank()) activePlaybackServerName = serverName
+    }
+
+    private fun clearPlaybackServerContext() {
+        activePlaybackServerId = null
+        activePlaybackHost = null
+        activePlaybackServerName = null
+    }
+
+    private fun savePlaybackHistory(
+        id: String,
+        title: String,
+        url: String,
+        pos: Long,
+        dur: Long,
+        mime: String
+    ) {
+        val latchedServerId = activePlaybackServerId ?: _connectedServerId.value
+        val host = activePlaybackHost ?: connectedHost ?: ""
+        val name = activePlaybackServerName ?: _connectedDeviceName.value ?: ""
+        viewModelScope.launch {
+            val resolvedServerId = latchedServerId?.takeIf { it.isNotBlank() }
+                ?: settingsRepository.savedServerId.first()
+                ?: return@launch
+            settingsRepository.savePlaybackProgress(
+                PlayedMediaItem(
+                    id = id,
+                    title = title,
+                    streamUrl = url,
+                    positionMs = pos,
+                    durationMs = dur,
+                    mimeType = mime,
+                    serverId = resolvedServerId,
+                    serverHost = host,
+                    serverName = name
+                )
+            )
+        }
+    }
 
     private fun flushPlaybackProgress() {
         val media = _currentMedia.value
         val state = playerManager.playbackState.value
         if (media != null && state.positionMs > 0) {
-            val host = connectedHost ?: ""
-            val name = _connectedDeviceName.value ?: ""
             lastHistorySaveTime = System.currentTimeMillis()
             lastHistorySavePos = state.positionMs
             lastHistorySaveMediaId = media.id
-            viewModelScope.launch {
-                settingsRepository.savePlaybackProgress(
-                    PlayedMediaItem(
-                        id = media.id,
-                        title = media.title,
-                        streamUrl = media.uri,
-                        positionMs = state.positionMs,
-                        durationMs = state.durationMs,
-                        mimeType = media.mimeType,
-                        serverHost = host,
-                        serverName = name
-                    )
-                )
-            }
+            savePlaybackHistory(
+                id = media.id,
+                title = media.title,
+                url = media.uri,
+                pos = state.positionMs,
+                dur = state.durationMs,
+                mime = media.mimeType
+            )
         }
     }
 
@@ -320,16 +465,31 @@ class TvMainViewModel(application: Application) : AndroidViewModel(application) 
                 when (state) {
                     is ConnectionState.Connected -> {
                         connectedHost = state.host
+                        _connectedHost.value = state.host
                         connectedPort = state.port
+                        _connectedServerId.value = state.serverId
                         if (!state.deviceName.isNullOrBlank()) {
                             _connectedDeviceName.value = state.deviceName
-                            settingsRepository.savePairedServer(state.host, state.port, state.deviceName)
                         }
+                        settingsRepository.savePairedServer(
+                            host = state.host,
+                            port = state.port,
+                            deviceName = state.deviceName,
+                            serverId = state.serverId
+                        )
+                        tvClient.send(SocketMessage.PlaylistAction(PlaylistCommand.REQUEST_SYNC))
+                        fetchPhoneLibrary()
                     }
                     is ConnectionState.Disconnected,
+                    is ConnectionState.AuthFailed,
                     is ConnectionState.Error -> {
                         connectedHost = null
+                        _connectedHost.value = null
                         _connectedDeviceName.value = null
+                        _connectedServerId.value = null
+                        _phoneLibrary.value = emptyList()
+                        _libraryError.value = null
+                        _isLoadingLibrary.value = false
                     }
                     else -> {}
                 }
@@ -339,13 +499,10 @@ class TvMainViewModel(application: Application) : AndroidViewModel(application) 
 
     fun connectToPhone(host: String, port: Int, passwordOrToken: String, deviceName: String? = null) {
         connectedHost = host
+        _connectedHost.value = host
         connectedPort = port
         if (!deviceName.isNullOrBlank()) {
             _connectedDeviceName.value = deviceName
-        }
-
-        viewModelScope.launch {
-            settingsRepository.savePairedServer(host, port, deviceName)
         }
 
         tvClient.connect(
@@ -387,11 +544,20 @@ class TvMainViewModel(application: Application) : AndroidViewModel(application) 
                     is SocketMessage.DeviceInfo -> {
                         _connectedDeviceName.value = msg.specs.deviceName
                         connectedHost?.let { host ->
-                            settingsRepository.savePairedServer(host, connectedPort, msg.specs.deviceName)
+                            settingsRepository.savePairedServer(
+                                host = host,
+                                port = connectedPort,
+                                deviceName = msg.specs.deviceName,
+                                serverId = _connectedServerId.value
+                            )
                         }
                     }
                     is SocketMessage.PlayMedia -> {
                         handlePlayMedia(msg.media, msg.streamUrl, msg.startPositionMs)
+                    }
+                    is SocketMessage.PlaylistUpdate -> {
+                        _playlist.value = msg.items
+                        _currentPlaylistIndex.value = msg.currentIndex
                     }
                     is SocketMessage.ControlCommand -> {
                         handleControlCommand(msg.command, msg.value)
@@ -412,6 +578,7 @@ class TvMainViewModel(application: Application) : AndroidViewModel(application) 
         } else {
             "http://$host:$connectedPort/api/media/stream/${media.id}"
         }
+        latchPlaybackServerContext()
         _currentMedia.value = media
 
         viewModelScope.launch {
@@ -444,8 +611,12 @@ class TvMainViewModel(application: Application) : AndroidViewModel(application) 
             PlaybackCommand.VOLUME_UP -> playerManager.setVolume(playerManager.playbackState.value.volume + 0.1f)
             PlaybackCommand.VOLUME_DOWN -> playerManager.setVolume(playerManager.playbackState.value.volume - 0.1f)
             PlaybackCommand.SET_VOLUME -> playerManager.setVolume(value / 100f)
-            PlaybackCommand.NEXT -> playerManager.seekBy(10000)
-            PlaybackCommand.PREVIOUS -> playerManager.seekBy(-10000)
+            PlaybackCommand.NEXT -> {
+                if (_playlist.value.size > 1) playNextInQueue() else playerManager.seekBy(10000)
+            }
+            PlaybackCommand.PREVIOUS -> {
+                if (_playlist.value.size > 1) playPreviousInQueue() else playerManager.seekBy(-10000)
+            }
             PlaybackCommand.SEEK_FORWARD -> playerManager.seekBy(10000)
             PlaybackCommand.SEEK_BACKWARD -> playerManager.seekBy(-10000)
             PlaybackCommand.DPAD_UP -> _dpadKeyEvents.tryEmit(KeyEvent.KEYCODE_DPAD_UP)
@@ -727,6 +898,7 @@ class TvMainViewModel(application: Application) : AndroidViewModel(application) 
 
     fun stopPlayback() {
         flushPlaybackProgress()
+        clearPlaybackServerContext()
         playerManager.stop()
         _currentMedia.value = null
         _photoUrl.value = null
@@ -756,7 +928,7 @@ class TvMainViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
-    fun resumeLastPlayed(lastPlayed: LastPlayedMedia) {
+    fun resumeLastPlayed(lastPlayed: LastPlayedMedia, restart: Boolean = false) {
         viewModelScope.launch {
             _resumeErrorMessage.value = null
             _isResuming.value = true
@@ -806,7 +978,9 @@ class TvMainViewModel(application: Application) : AndroidViewModel(application) 
                 }
 
                 // 3. Media is available! Prepare ExoPlayer and transition to player screen
-                val safePosition = if (lastPlayed.durationMs > 0 && lastPlayed.positionMs >= lastPlayed.durationMs - 2000L) {
+                val safePosition = if (restart) {
+                    0L
+                } else if (lastPlayed.durationMs > 0 && lastPlayed.positionMs >= lastPlayed.durationMs - 2000L) {
                     0L
                 } else {
                     lastPlayed.positionMs.coerceAtLeast(0L)
@@ -819,6 +993,11 @@ class TvMainViewModel(application: Application) : AndroidViewModel(application) 
                     mimeType = lastPlayed.mimeType,
                     mediaType = MediaType.VIDEO,
                     durationMs = lastPlayed.durationMs
+                )
+                latchPlaybackServerContext(
+                    serverId = _connectedServerId.value ?: settingsRepository.savedServerId.first(),
+                    host = activeHost,
+                    serverName = _connectedDeviceName.value ?: settingsRepository.savedServerName.first()
                 )
                 _photoUrl.value = null
                 playerManager.playMediaStream(streamUrl, lastPlayed.title, lastPlayed.id, lastPlayed.mimeType, safePosition)
@@ -833,14 +1012,14 @@ class TvMainViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
-    fun playHistoryItem(item: PlayedMediaItem) {
+    fun playHistoryItem(item: PlayedMediaItem, restart: Boolean = false) {
         viewModelScope.launch {
             _resumeErrorMessage.value = null
             _isResuming.value = true
             try {
                 val savedHost = settingsRepository.savedServerHost.first()
                 val savedPort = settingsRepository.savedServerPort.first()
-                val activeHost = connectedHost ?: if (item.serverHost.isNotBlank()) item.serverHost else savedHost
+                val activeHost = connectedHost ?: savedHost ?: item.serverHost.takeIf { it.isNotBlank() }
                 val activePort = if (connectedPort > 0) connectedPort else savedPort
 
                 if (activeHost.isNullOrBlank()) {
@@ -878,12 +1057,33 @@ class TvMainViewModel(application: Application) : AndroidViewModel(application) 
                     return@launch
                 }
 
-                val safePosition = if (item.durationMs > 0 && item.positionMs >= item.durationMs - 2000L) {
+                val safePosition = if (restart) {
+                    0L
+                } else if (item.durationMs > 0 && item.positionMs >= item.durationMs - 2000L) {
                     0L
                 } else {
                     item.positionMs.coerceAtLeast(0L)
                 }
 
+                val resolvedServerId = item.serverId.ifBlank { _connectedServerId.value ?: "" }
+                val updatedItem = item.copy(
+                    positionMs = 0L,
+                    serverId = resolvedServerId,
+                    serverHost = activeHost
+                )
+                if (restart) {
+                    try {
+                        settingsRepository.savePlaybackProgress(updatedItem)
+                    } catch (e: Exception) {
+                        Log.w(TAG, "Failed to reset playback progress on restart", e)
+                    }
+                }
+
+                latchPlaybackServerContext(
+                    serverId = resolvedServerId,
+                    host = activeHost,
+                    serverName = _connectedDeviceName.value ?: item.serverName.takeIf { it.isNotBlank() }
+                )
                 val isAudio = item.mimeType.startsWith("audio/")
                 _currentMedia.value = MediaItem(
                     id = item.id,
@@ -908,10 +1108,38 @@ class TvMainViewModel(application: Application) : AndroidViewModel(application) 
 
     fun clearHistory() {
         viewModelScope.launch {
-            val host = connectedHost
-            val name = _connectedDeviceName.value
-            settingsRepository.clearPlayedMediaHistory(host, name)
+            val targetServerId = _connectedServerId.value ?: settingsRepository.savedServerId.first()
+            if (!targetServerId.isNullOrBlank()) {
+                settingsRepository.clearPlayedMediaHistory(targetServerId)
+            }
             settingsRepository.clearLastPlayed()
+        }
+    }
+
+    fun removeHistoryItem(item: PlayedMediaItem) {
+        viewModelScope.launch {
+            val targetServerId = item.serverId.ifBlank {
+                _connectedServerId.value ?: settingsRepository.savedServerId.first() ?: ""
+            }
+            settingsRepository.removePlayedMediaItem(item.id, targetServerId)
+        }
+    }
+
+    fun togglePinHistoryItem(item: PlayedMediaItem) {
+        viewModelScope.launch {
+            val targetServerId = item.serverId.ifBlank {
+                _connectedServerId.value ?: settingsRepository.savedServerId.first() ?: ""
+            }
+            settingsRepository.togglePinMediaItem(item.id, targetServerId)
+        }
+    }
+
+    fun clearCompletedHistory() {
+        viewModelScope.launch {
+            val targetServerId = _connectedServerId.value ?: settingsRepository.savedServerId.first()
+            if (!targetServerId.isNullOrBlank()) {
+                settingsRepository.clearCompletedMediaHistory(targetServerId)
+            }
         }
     }
 
@@ -926,6 +1154,11 @@ class TvMainViewModel(application: Application) : AndroidViewModel(application) 
     fun unpairAndDisconnect() {
         viewModelScope.launch {
             settingsRepository.clearAuthToken()
+            settingsRepository.clearPairedServer()
+            settingsRepository.clearLastPlayed()
+            _phoneLibrary.value = emptyList()
+            _playlist.value = emptyList()
+            _currentPlaylistIndex.value = -1
             tvClient.disconnect()
         }
     }

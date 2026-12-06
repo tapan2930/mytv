@@ -2,6 +2,7 @@ package com.localcast.core.network.client
 
 import android.util.Log
 import com.localcast.core.model.DeviceSpecs
+import com.localcast.core.model.MediaItem
 import com.localcast.core.model.PlaybackCommand
 import com.localcast.core.model.PlaybackState
 import com.localcast.core.model.SocketMessage
@@ -13,11 +14,14 @@ import io.ktor.client.plugins.websocket.WebSockets
 import io.ktor.client.plugins.websocket.webSocket
 import io.ktor.client.request.forms.formData
 import io.ktor.client.request.forms.submitFormWithBinaryData
+import io.ktor.client.request.get
 import io.ktor.client.request.header
 import io.ktor.client.request.setBody
+import io.ktor.client.statement.bodyAsText
 import io.ktor.http.Headers
 import io.ktor.http.HttpHeaders
 import io.ktor.http.HttpMethod
+import io.ktor.http.isSuccess
 import io.ktor.serialization.kotlinx.json.json
 import io.ktor.websocket.Frame
 import io.ktor.websocket.close
@@ -49,7 +53,12 @@ sealed class ConnectionState {
     object Disconnected : ConnectionState()
     object Connecting : ConnectionState()
     data class Authenticating(val host: String, val port: Int) : ConnectionState()
-    data class Connected(val host: String, val port: Int, val deviceName: String? = null) : ConnectionState()
+    data class Connected(
+        val host: String,
+        val port: Int,
+        val deviceName: String? = null,
+        val serverId: String? = null
+    ) : ConnectionState()
     data class AuthFailed(val reason: String) : ConnectionState()
     data class Error(val error: Throwable) : ConnectionState()
 }
@@ -140,7 +149,12 @@ class LocalTvClient(
             when (message) {
                 is SocketMessage.AuthResponse -> {
                     if (message.success) {
-                        _connectionState.value = ConnectionState.Connected(host, port, message.serverDeviceName)
+                        _connectionState.value = ConnectionState.Connected(
+                            host = host,
+                            port = port,
+                            deviceName = message.serverDeviceName,
+                            serverId = message.serverDeviceId
+                        )
                         message.sessionToken?.let { token ->
                             onNewTokenReceived?.invoke(token)
                         }
@@ -174,6 +188,16 @@ class LocalTvClient(
 
     fun updatePlaybackState(state: PlaybackState) {
         send(SocketMessage.StateUpdate(state))
+    }
+
+    suspend fun fetchMediaLibrary(host: String, port: Int, token: String, type: String = "ALL"): List<MediaItem> {
+        val response = httpClient.get("http://$host:$port/api/media/list?type=$type") {
+            header(HttpHeaders.Authorization, "Bearer $token")
+        }
+        if (!response.status.isSuccess()) {
+            throw IllegalStateException("Server returned ${response.status.value}")
+        }
+        return json.decodeFromString<List<MediaItem>>(response.bodyAsText())
     }
 
     fun disconnect() {

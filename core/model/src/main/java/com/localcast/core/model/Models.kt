@@ -79,6 +79,15 @@ enum class InstallStatus {
 }
 
 @Serializable
+enum class PlaylistCommand {
+    PLAY_INDEX,
+    REMOVE_INDEX,
+    REQUEST_SYNC,
+    CAST_MEDIA_ID,
+    ADD_MEDIA_ID
+}
+
+@Serializable
 sealed class SocketMessage {
     @Serializable
     data class AuthRequest(val token: String, val clientName: String, val clientRole: String) : SocketMessage()
@@ -88,7 +97,8 @@ sealed class SocketMessage {
         val success: Boolean,
         val message: String,
         val sessionToken: String? = null,
-        val serverDeviceName: String? = null
+        val serverDeviceName: String? = null,
+        val serverDeviceId: String? = null
     ) : SocketMessage()
 
     @Serializable
@@ -106,6 +116,19 @@ sealed class SocketMessage {
 
     @Serializable
     data class StateUpdate(val state: PlaybackState) : SocketMessage()
+
+    @Serializable
+    data class PlaylistUpdate(
+        val items: List<MediaItem>,
+        val currentIndex: Int = -1
+    ) : SocketMessage()
+
+    @Serializable
+    data class PlaylistAction(
+        val action: PlaylistCommand,
+        val index: Int = -1,
+        val mediaId: String? = null
+    ) : SocketMessage()
 
     @Serializable
     data class ApkTransferOffer(

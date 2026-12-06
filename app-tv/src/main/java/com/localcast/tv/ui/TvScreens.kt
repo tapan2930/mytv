@@ -475,6 +475,10 @@ fun TvPlayerScreen(
     val playbackState by viewModel.playbackState.collectAsState()
     val connectedDeviceName by viewModel.connectedDeviceName.collectAsState()
     val audioTracks by viewModel.audioTracks.collectAsState()
+    val subtitleTracks by viewModel.subtitleTracks.collectAsState()
+    val mediaFormatInfo by viewModel.mediaFormatInfo.collectAsState()
+    val playlist by viewModel.playlist.collectAsState()
+    val currentPlaylistIndex by viewModel.currentPlaylistIndex.collectAsState()
 
     // Latch onto last active media/photo to prevent black flashes during the 300ms exit fade
     var lastActiveMedia by remember { mutableStateOf(media) }
@@ -516,6 +520,10 @@ fun TvPlayerScreen(
                 media = activeMedia,
                 playbackState = playbackState,
                 audioTracks = audioTracks,
+                subtitleTracks = subtitleTracks,
+                mediaFormatInfo = mediaFormatInfo,
+                playlist = playlist,
+                currentPlaylistIndex = currentPlaylistIndex,
                 viewModel = viewModel,
                 onPlayerViewCreated = onPlayerViewCreated
             )

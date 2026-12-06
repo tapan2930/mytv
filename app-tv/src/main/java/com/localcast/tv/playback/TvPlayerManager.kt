@@ -9,6 +9,7 @@ import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.common.TrackSelectionOverride
 import androidx.media3.common.Tracks
+import androidx.media3.common.VideoSize
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.exoplayer.ExoPlayer
 import com.localcast.core.model.PlaybackState
@@ -29,6 +30,39 @@ data class AudioTrackInfo(
     val language: String?,
     val isSelected: Boolean
 )
+
+data class SubtitleTrackInfo(
+    val groupIndex: Int,
+    val trackIndex: Int,
+    val label: String,
+    val language: String?,
+    val isSelected: Boolean
+)
+
+data class MediaFormatInfo(
+    val videoWidth: Int = 0,
+    val videoHeight: Int = 0,
+    val frameRate: Float = 0f,
+    val videoCodec: String? = null,
+    val audioChannels: Int = 0,
+    val audioCodec: String? = null,
+    val audioSampleRate: Int = 0
+) {
+    val audioChannelLabel: String?
+        get() = when (audioChannels) {
+            1 -> "1.0"
+            2 -> "2.0"
+            6 -> "5.1"
+            8 -> "7.1"
+            in 3..16 -> "${audioChannels}ch"
+            else -> null
+        }
+
+    val audioBadgeText: String?
+        get() = listOfNotNull(audioCodec, audioChannelLabel)
+            .joinToString(" ")
+            .takeIf { it.isNotBlank() }
+}
 
 @OptIn(UnstableApi::class)
 class TvPlayerManager(private val context: Context) {
@@ -51,6 +85,12 @@ class TvPlayerManager(private val context: Context) {
     private val _audioTracks = MutableStateFlow<List<AudioTrackInfo>>(emptyList())
     val audioTracks: StateFlow<List<AudioTrackInfo>> = _audioTracks.asStateFlow()
 
+    private val _subtitleTracks = MutableStateFlow<List<SubtitleTrackInfo>>(emptyList())
+    val subtitleTracks: StateFlow<List<SubtitleTrackInfo>> = _subtitleTracks.asStateFlow()
+
+    private val _mediaFormatInfo = MutableStateFlow(MediaFormatInfo())
+    val mediaFormatInfo: StateFlow<MediaFormatInfo> = _mediaFormatInfo.asStateFlow()
+
     private var currentTitle: String = ""
     private var currentMediaId: String? = null
     var currentStreamUrl: String = ""
@@ -63,6 +103,11 @@ class TvPlayerManager(private val context: Context) {
 
     private fun initPlayer() {
         val player = ExoPlayer.Builder(context).build()
+        // Subtitles off by default
+        player.trackSelectionParameters = player.trackSelectionParameters
+            .buildUpon()
+            .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, true)
+            .build()
         player.addListener(object : Player.Listener {
             override fun onIsPlayingChanged(isPlaying: Boolean) {
                 updateState()
@@ -80,6 +125,17 @@ class TvPlayerManager(private val context: Context) {
 
             override fun onTracksChanged(tracks: Tracks) {
                 updateAudioTracks(tracks)
+                updateSubtitleTracks(tracks)
+                updateMediaFormatInfo(tracks)
+            }
+
+            override fun onVideoSizeChanged(videoSize: VideoSize) {
+                if (videoSize.width > 0 && videoSize.height > 0) {
+                    _mediaFormatInfo.value = _mediaFormatInfo.value.copy(
+                        videoWidth = videoSize.width,
+                        videoHeight = videoSize.height
+                    )
+                }
             }
         })
         _exoPlayer = player
@@ -136,6 +192,127 @@ class TvPlayerManager(private val context: Context) {
         selectAudioTrack(tracks[nextIdx])
     }
 
+    private fun updateSubtitleTracks(tracks: Tracks) {
+        val list = mutableListOf<SubtitleTrackInfo>()
+        val isTextDisabled = exoPlayer.trackSelectionParameters.disabledTrackTypes.contains(C.TRACK_TYPE_TEXT)
+        var textGroupIdx = 0
+        for (group in tracks.groups) {
+            if (group.type == C.TRACK_TYPE_TEXT) {
+                for (i in 0 until group.length) {
+                    val format = group.getTrackFormat(i)
+                    val lang = format.language?.uppercase()
+                    val label = format.label ?: if (!lang.isNullOrBlank()) "Subtitle ($lang)" else "Subtitle Track ${list.size + 1}"
+                    list.add(
+                        SubtitleTrackInfo(
+                            groupIndex = textGroupIdx,
+                            trackIndex = i,
+                            label = label,
+                            language = lang,
+                            isSelected = !isTextDisabled && group.isTrackSelected(i)
+                        )
+                    )
+                }
+                textGroupIdx++
+            }
+        }
+        _subtitleTracks.value = list
+    }
+
+    fun selectSubtitleTrack(track: SubtitleTrackInfo) {
+        val textGroups = exoPlayer.currentTracks.groups.filter { it.type == C.TRACK_TYPE_TEXT }
+        if (track.groupIndex in textGroups.indices) {
+            val targetGroup = textGroups[track.groupIndex]
+            exoPlayer.trackSelectionParameters = exoPlayer.trackSelectionParameters
+                .buildUpon()
+                .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false)
+                .setOverrideForType(
+                    TrackSelectionOverride(
+                        targetGroup.mediaTrackGroup,
+                        track.trackIndex
+                    )
+                )
+                .build()
+            updateSubtitleTracks(exoPlayer.currentTracks)
+        }
+    }
+
+    fun disableSubtitles() {
+        exoPlayer.trackSelectionParameters = exoPlayer.trackSelectionParameters
+            .buildUpon()
+            .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, true)
+            .clearOverridesOfType(C.TRACK_TYPE_TEXT)
+            .build()
+        updateSubtitleTracks(exoPlayer.currentTracks)
+    }
+
+    private fun updateMediaFormatInfo(tracks: Tracks) {
+        var selectedVideoWidth = _mediaFormatInfo.value.videoWidth
+        var selectedVideoHeight = _mediaFormatInfo.value.videoHeight
+        var selectedFps = 0f
+        var selectedVideoCodec: String? = null
+        var selectedChannels = 0
+        var selectedAudioCodec: String? = null
+        var selectedSampleRate = 0
+
+        for (group in tracks.groups) {
+            if (group.type == C.TRACK_TYPE_VIDEO && group.length > 0) {
+                val idx = (0 until group.length).firstOrNull { group.isTrackSelected(it) } ?: 0
+                val fmt = group.getTrackFormat(idx)
+                if (fmt.width > 0) selectedVideoWidth = fmt.width
+                if (fmt.height > 0) selectedVideoHeight = fmt.height
+                if (fmt.frameRate > 0f) selectedFps = fmt.frameRate
+                selectedVideoCodec = mapVideoCodec(fmt.sampleMimeType, fmt.codecs)
+            } else if (group.type == C.TRACK_TYPE_AUDIO && group.length > 0) {
+                val idx = (0 until group.length).firstOrNull { group.isTrackSelected(it) } ?: continue
+                val fmt = group.getTrackFormat(idx)
+                if (fmt.channelCount > 0) selectedChannels = fmt.channelCount
+                if (fmt.sampleRate > 0) selectedSampleRate = fmt.sampleRate
+                selectedAudioCodec = mapAudioCodec(fmt.sampleMimeType, fmt.codecs)
+            }
+        }
+
+        _mediaFormatInfo.value = MediaFormatInfo(
+            videoWidth = selectedVideoWidth,
+            videoHeight = selectedVideoHeight,
+            frameRate = selectedFps,
+            videoCodec = selectedVideoCodec,
+            audioChannels = selectedChannels,
+            audioCodec = selectedAudioCodec,
+            audioSampleRate = selectedSampleRate
+        )
+    }
+
+    private fun mapVideoCodec(mime: String?, codecs: String?): String? {
+        val m = mime?.lowercase().orEmpty()
+        val c = codecs?.lowercase().orEmpty()
+        return when {
+            m.contains("hevc") || m.contains("h265") || c.startsWith("hev") || c.startsWith("hvc") -> "HEVC"
+            m.contains("avc") || m.contains("h264") || c.startsWith("avc") -> "H.264"
+            m.contains("vp9") || c.startsWith("vp09") -> "VP9"
+            m.contains("av01") || c.startsWith("av01") -> "AV1"
+            m.contains("mp4v") -> "MPEG-4"
+            else -> null
+        }
+    }
+
+    private fun mapAudioCodec(mime: String?, codecs: String?): String? {
+        val m = mime?.lowercase().orEmpty()
+        val c = codecs?.lowercase().orEmpty()
+        return when {
+            m.contains("eac3-joc") || c.contains("ec+3") -> "ATMOS"
+            m.contains("eac3") -> "EAC3"
+            m.contains("ac3") -> "AC3"
+            m.contains("dts") -> "DTS"
+            m.contains("mp4a") || m.contains("aac") -> "AAC"
+            m.contains("opus") -> "OPUS"
+            m.contains("vorbis") -> "VORBIS"
+            m.contains("flac") -> "FLAC"
+            m.contains("mpeg") -> "MP3"
+            m.contains("raw") -> "PCM"
+            else -> null
+        }
+    }
+
     private fun startProgressPolling() {
         progressPollJob?.cancel()
         progressPollJob = scope.launch {
@@ -153,9 +330,16 @@ class TvPlayerManager(private val context: Context) {
         currentMediaId = id
         currentStreamUrl = streamUrl
         currentMimeType = mimeType
+        _mediaFormatInfo.value = MediaFormatInfo()
 
         val mediaItem = MediaItem.fromUri(streamUrl)
         exoPlayer.setMediaItem(mediaItem, startPositionMs)
+        // Subtitles off by default on new playback
+        exoPlayer.trackSelectionParameters = exoPlayer.trackSelectionParameters
+            .buildUpon()
+            .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, true)
+            .clearOverridesOfType(C.TRACK_TYPE_TEXT)
+            .build()
         exoPlayer.playWhenReady = true
         exoPlayer.prepare()
         exoPlayer.play()
@@ -210,6 +394,7 @@ class TvPlayerManager(private val context: Context) {
             player.stop()
             player.clearMediaItems()
         }
+        _mediaFormatInfo.value = MediaFormatInfo()
         updateState()
     }
 

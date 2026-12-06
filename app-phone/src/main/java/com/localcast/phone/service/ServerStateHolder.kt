@@ -56,6 +56,14 @@ object ServerStateHolder {
     private val _currentPlaylistIndex = MutableStateFlow(-1)
     val currentPlaylistIndex: StateFlow<Int> = _currentPlaylistIndex.asStateFlow()
 
+    @Volatile
+    private var lastAutoAdvancedMediaId: String? = null
+
+    @Volatile
+    private var lastAutoAdvancedIndex: Int = -1
+
+    private val _cachedMediaList = MutableStateFlow<List<MediaItem>>(emptyList())
+
     private const val MAX_MEDIA_CACHE = 5000
     private val _allMediaMap = object : LinkedHashMap<String, MediaItem>(256, 0.75f, true) {
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, MediaItem>?): Boolean {
@@ -64,12 +72,15 @@ object ServerStateHolder {
     }
 
     fun updateMediaList(items: List<MediaItem>) {
+        _cachedMediaList.value = items
         synchronized(_allMediaMap) {
             for (item in items) {
                 _allMediaMap[item.id] = item
             }
         }
     }
+
+    fun getCachedMediaList(): List<MediaItem> = _cachedMediaList.value
 
     fun findMedia(id: String): MediaItem? {
         return synchronized(_allMediaMap) {
@@ -81,9 +92,19 @@ object ServerStateHolder {
         _storageApks.value = list
     }
 
+    fun broadcastPlaylist() {
+        broadcast(
+            SocketMessage.PlaylistUpdate(
+                items = _playlist.value,
+                currentIndex = _currentPlaylistIndex.value
+            )
+        )
+    }
+
     fun updatePlaylist(list: List<MediaItem>, index: Int = _currentPlaylistIndex.value) {
         _playlist.value = list
         _currentPlaylistIndex.value = index
+        broadcastPlaylist()
     }
 
     fun addToPlaylist(item: MediaItem) {
@@ -92,6 +113,8 @@ object ServerStateHolder {
         _playlist.value = current
         if (_currentPlaylistIndex.value == -1) {
             playPlaylistItem(0)
+        } else {
+            broadcastPlaylist()
         }
     }
 
@@ -106,10 +129,14 @@ object ServerStateHolder {
             _currentPlaylistIndex.value = current.lastIndex
         }
 
+        lastAutoAdvancedMediaId = null
+        lastAutoAdvancedIndex = -1
+
         val ip = serverIp.value ?: "127.0.0.1"
         val port = serverPort.value
         val streamUrl = "http://$ip:$port/api/media/stream/${media.id}"
         updateNowPlaying(media)
+        broadcastPlaylist()
         broadcast(SocketMessage.PlayMedia(media, streamUrl, 0))
     }
 
@@ -117,11 +144,14 @@ object ServerStateHolder {
         val list = _playlist.value
         if (index in list.indices) {
             _currentPlaylistIndex.value = index
+            lastAutoAdvancedMediaId = null
+            lastAutoAdvancedIndex = -1
             val media = list[index]
             val ip = serverIp.value ?: "127.0.0.1"
             val port = serverPort.value
             val streamUrl = "http://$ip:$port/api/media/stream/${media.id}"
             updateNowPlaying(media)
+            broadcastPlaylist()
             broadcast(SocketMessage.PlayMedia(media, streamUrl, 0))
         }
     }
@@ -145,19 +175,26 @@ object ServerStateHolder {
     fun removeFromPlaylist(index: Int) {
         val current = _playlist.value.toMutableList()
         if (index in current.indices) {
+            val oldIndex = _currentPlaylistIndex.value
             current.removeAt(index)
             _playlist.value = current
             if (current.isEmpty()) {
                 _currentPlaylistIndex.value = -1
-            } else if (_currentPlaylistIndex.value >= current.size) {
+            } else if (index < oldIndex) {
+                _currentPlaylistIndex.value = (oldIndex - 1).coerceAtLeast(0)
+            } else if (oldIndex >= current.size) {
                 _currentPlaylistIndex.value = current.lastIndex
             }
+            broadcastPlaylist()
         }
     }
 
     fun clearPlaylist() {
         _playlist.value = emptyList()
         _currentPlaylistIndex.value = -1
+        lastAutoAdvancedMediaId = null
+        lastAutoAdvancedIndex = -1
+        broadcastPlaylist()
     }
 
     fun updateServerRunning(running: Boolean, ip: String? = null, port: Int = 8844) {
@@ -176,7 +213,20 @@ object ServerStateHolder {
 
     fun updatePlaybackState(state: PlaybackState) {
         _playbackState.value = state
-        if (state.isEnded) {
+        if (!state.isEnded) {
+            if (lastAutoAdvancedMediaId == state.currentMediaId) {
+                lastAutoAdvancedMediaId = null
+            }
+            return
+        }
+
+        val currentId = state.currentMediaId
+        val activeIdx = _currentPlaylistIndex.value
+        val matchesActive = currentId != null && currentId == _nowPlayingMedia.value?.id
+        val alreadyAdvanced = lastAutoAdvancedIndex == activeIdx && lastAutoAdvancedMediaId == currentId
+        if (matchesActive && !alreadyAdvanced) {
+            lastAutoAdvancedIndex = activeIdx
+            lastAutoAdvancedMediaId = currentId
             playNext()
         }
     }
